@@ -87,7 +87,6 @@ public:
     void loadPlugin(std::shared_ptr<IPlugin> p) { plugins[p->getName()] = p; }
 
     void loadLibrary(std::string path) {
-        // Автоматическая коррекция расширения в зависимости от ОС
 #ifdef _WIN32
         if (path.find(".so") != std::string::npos) path.replace(path.find(".so"), 3, ".dll");
 #else
@@ -99,7 +98,6 @@ public:
         IPlugin* externalPlugin = nullptr;
 
 #ifdef _WIN32
-        // --- Логика для Windows ---
         HMODULE hLib = LoadLibraryA(path.c_str());
         if (!hLib) {
             std::cerr << "[PVM] Error: Could not load DLL: " << path << " (Code: " << GetLastError() << ")" << std::endl;
@@ -107,7 +105,6 @@ public:
         }
         CreatePluginFunc createFunc = (CreatePluginFunc)GetProcAddress(hLib, "create_plugin");
 #else
-        // --- Логика для Linux ---
         void* hLib = dlopen(path.c_str(), RTLD_LAZY);
         if (!hLib) {
             std::cerr << "[PVM] Error: Could not load .so: " << dlerror() << std::endl;
@@ -132,7 +129,10 @@ public:
 #endif
         }
     }
-
+    void setCode(const std::vector<uint8_t>& newCode) {
+        this->code = newCode;
+        this->pc = 0;
+    }
     uint32_t read32() { uint32_t v = *(uint32_t*)&code[pc]; pc += 4; return v; }
     int64_t read64() { int64_t v = *(int64_t*)&code[pc]; pc += 8; return v; }
     double read_dbl() { double v = *(double*)&code[pc]; pc += 8; return v; }
@@ -142,7 +142,6 @@ public:
         uint8_t op = code[pc++];
 
         switch (op) {
-            // 0x00 - 0x0F: SYSTEM & FLOW
         case 0x00: running = false; break;
         case 0x01: break; // NOP
         case 0x02: pc = read32(); break; // JMP
@@ -153,8 +152,6 @@ public:
         case 0x07: { cells[--sp] = cells[read32()]; break; } // PUSH
         case 0x08: { cells[read32()] = cells[sp++]; break; } // POP
         case 0x09: { cells[sp - 1] = cells[sp]; sp--; break; } // DUP
-
-                 // 0x10 - 0x1F: INT MATH
         case 0x10: { uint32_t r = read32(), a = read32(), b = read32(); cells[r].v_int = cells[a].v_int + cells[b].v_int; cells[r].type = T_INT; break; }
         case 0x11: { uint32_t r = read32(), a = read32(), b = read32(); cells[r].v_int = cells[a].v_int - cells[b].v_int; cells[r].type = T_INT; break; }
         case 0x12: { uint32_t r = read32(), a = read32(), b = read32(); cells[r].v_int = cells[a].v_int * cells[b].v_int; cells[r].type = T_INT; break; }
@@ -163,15 +160,11 @@ public:
         case 0x15: { cells[read32()].v_int++; break; } // INC
         case 0x16: { cells[read32()].v_int--; break; } // DEC
         case 0x17: { uint32_t r = read32(), a = read32(); cells[r].v_int = -cells[a].v_int; cells[r].type = T_INT; break; } // NEG
-
-                 // 0x20 - 0x2F: FLOAT MATH
         case 0x20: { uint32_t r = read32(), a = read32(), b = read32(); cells[r].v_float = cells[a].v_float + cells[b].v_float; cells[r].type = T_FLOAT; break; }
         case 0x21: { uint32_t r = read32(), a = read32(), b = read32(); cells[r].v_float = cells[a].v_float - cells[b].v_float; cells[r].type = T_FLOAT; break; }
         case 0x22: { uint32_t r = read32(), a = read32(), b = read32(); cells[r].v_float = cells[a].v_float * cells[b].v_float; cells[r].type = T_FLOAT; break; }
         case 0x23: { uint32_t r = read32(), a = read32(), b = read32(); if (cells[b].v_float != 0) cells[r].v_float = cells[a].v_float / cells[b].v_float; cells[r].type = T_FLOAT; break; }
         case 0x24: { uint32_t r = read32(), a = read32(); cells[r].v_float = -cells[a].v_float; cells[r].type = T_FLOAT; break; }
-
-                 // 0x30 - 0x3F: LOGIC & BITWISE
         case 0x30: { uint32_t r = read32(), a = read32(), b = read32(); cells[r].v_int = cells[a].v_int & cells[b].v_int; cells[r].type = T_INT; break; }
         case 0x31: { uint32_t r = read32(), a = read32(), b = read32(); cells[r].v_int = cells[a].v_int | cells[b].v_int; cells[r].type = T_INT; break; }
         case 0x32: { uint32_t r = read32(), a = read32(), b = read32(); cells[r].v_int = cells[a].v_int ^ cells[b].v_int; cells[r].type = T_INT; break; }
@@ -181,8 +174,6 @@ public:
         case 0x36: { uint32_t r = read32(), a = read32(), b = read32(); cells[r].v_int = (cells[a].v_int == cells[b].v_int); cells[r].type = T_INT; break; }
         case 0x37: { uint32_t r = read32(), a = read32(), b = read32(); cells[r].v_int = (cells[a].v_int > cells[b].v_int); cells[r].type = T_INT; break; }
         case 0x38: { uint32_t r = read32(), a = read32(), b = read32(); cells[r].v_int = (cells[a].v_int < cells[b].v_int); cells[r].type = T_INT; break; }
-
-                 // 0x40 - 0x4F: VARS & CASTS
         case 0x40: { uint32_t r = read32(); cells[r].v_int = read64(); cells[r].type = T_INT; break; }
         case 0x41: { uint32_t r = read32(); cells[r].v_float = read_dbl(); cells[r].type = T_FLOAT; break; }
         case 0x42: { uint32_t r = read32(), len = read32(); cells[r].v_str = std::string((char*)&code[pc], len); pc += len; cells[r].type = T_STR; break; }
@@ -193,16 +184,15 @@ public:
         case 0x47: { uint32_t r = read32(), s = read32(); cells[r].v_int = cells[s].type; cells[r].type = T_INT; break; } // TYPEOF
         case 0x48: {
             uint32_t d = read32();
-            cells[d].clear(); // Очищаем старые данные перед копированием
+            cells[d].clear();
             break;
         }
-                 // 0x50 - 0x5F: I/O & STRINGS
         case 0x50: {
             uint32_t r = read32();
             if (cells[r].type == T_INT) std::cout << cells[r].v_int;
             else if (cells[r].type == T_STR) std::cout << cells[r].v_str;
             else if (cells[r].type == T_FLOAT) std::cout << cells[r].v_float;
-            std::cout.flush(); // ВОТ ЭТО ДОБАВЬ, чтобы текст сразу летел в консоль
+            std::cout.flush(); 
             break;
         }
         case 0x51: { std::cout << std::endl; break; }
@@ -210,10 +200,32 @@ public:
         case 0x53: { uint32_t r = read32(), a = read32(), b = read32(); cells[r].v_str = cells[a].v_str + cells[b].v_str; cells[r].type = T_STR; break; } // CONCAT
         case 0x54: { uint32_t r = read32(), a = read32(); cells[r].v_int = cells[a].v_str.length(); cells[r].type = T_INT; break; } // STRLEN
         case 0x55: { uint32_t r = read32(), a = read32(), b = read32(); cells[r].v_int = (cells[a].v_str == cells[b].v_str); cells[r].type = T_INT; break; } // STRCMP
+        case 0x60: {
+            uint32_t v = read32();
+            if (cells[v].type == T_STR) {
+                system(cells[v].v_str.c_str());
+            }
+            break;
+        }
+        case 0x61: { 
+            uint32_t v = read32();
+            std::string info = "";
 
-                 // 0x60 - 0x6F: ARRAYS & MEMORY
-        case 0x60: { uint32_t r = read32(), sz = read32(); cells[r].v_arr = new std::vector<Cell>(cells[sz].v_int); cells[r].type = T_ARR; cells[r].is_dyn = true; break; }
-        case 0x61: { uint32_t arr = read32(), idx = read32(), val = read32(); if (cells[arr].type == T_ARR) (*cells[arr].v_arr)[cells[idx].v_int] = cells[val]; break; }
+#ifdef _WIN32
+            info += "Windows";
+#elif __linux__
+            info += "Linux";
+#else
+            info += "Unknown OS";
+#endif
+
+            info += "|Loader: PIBR v1.0"; 
+            info += "|Brand: ParrotSoft"; 
+
+            cells[v].v_str = info;
+            cells[v].type = T_STR;
+            break;
+        }
         case 0x62: { uint32_t r = read32(), arr = read32(), idx = read32(); if (cells[arr].type == T_ARR) cells[r] = (*cells[arr].v_arr)[cells[idx].v_int]; break; }
         case 0x63: {
             uint32_t r = read32(), sz = read32();
@@ -227,8 +239,6 @@ public:
             cells[r].v_ptr = nullptr;
             break;
         }
-
-                 // 0x70 - 0x7F: PLUGINS
         case 0x70: {
             uint8_t len = code[pc++]; std::string name((char*)&code[pc], len); pc += len;
             uint32_t cmd = read32(); uint32_t sc = read32();
@@ -369,11 +379,34 @@ public:
             case 0x55: { uint32_t r = read32(), a = read32(), b = read32(); out << "cells[" << idx(r) << "].v_int = (cells[" << idx(a) << "].v_str == cells[" << idx(b) << "].v_str); cells[" << idx(r) << "].type = T_INT;\n"; break; }
 
                      // 0x60 - 0x6F: ARRAYS & MEMORY
-            case 0x60: { uint32_t r = read32(), sz = read32(); out << "cells[" << idx(r) << "].v_arr = new std::vector<Cell>(cells[" << idx(sz) << "].v_int); cells[" << idx(r) << "].type = T_ARR; cells[" << idx(r) << "].is_dyn = true;\n"; break; }
-            case 0x61: { uint32_t arr = read32(), i = read32(), v = read32(); out << "if(cells[" << idx(arr) << "].type == T_ARR) (*cells[" << idx(arr) << "].v_arr)[cells[" << idx(i) << "].v_int] = cells[" << idx(v) << "];\n"; break; }
-            case 0x62: { uint32_t r = read32(), arr = read32(), i = read32(); out << "if(cells[" << idx(arr) << "].type == T_ARR) cells[" << idx(r) << "] = (*cells[" << idx(arr) << "].v_arr)[cells[" << idx(i) << "].v_int];\n"; break; }
-            case 0x63: { uint32_t r = read32(), sz = read32(); out << "cells[" << idx(r) << "].v_ptr = VirtualAlloc(NULL, cells[" << idx(sz) << "].v_int, MEM_COMMIT, PAGE_READWRITE); cells[" << idx(r) << "].type = T_PTR;\n"; break; }
-            case 0x64: { uint32_t r = read32(); out << "if(cells[" << idx(r) << "].v_ptr) VirtualFree(cells[" << idx(r) << "].v_ptr, 0, MEM_RELEASE); cells[" << idx(r) << "].v_ptr = nullptr;\n"; break; }
+            case 0x60: { // system
+                uint32_t v = read32();
+                out << "if(cells[" << idx(v) << "].type == T_STR) system(cells[" << idx(v) << "].v_str.c_str());\n";
+                break;
+            }
+            case 0x61: { // get_info
+                uint32_t v = read32();
+                out << "cells[" << idx(v) << "].v_str = \"Windows|Loader: PIBR v1.0|Brand: ParrotSoft\";\n";
+                out << "cells[" << idx(v) << "].type = T_STR;\n";
+                break;
+            }
+            case 0x62: { // arr_get
+                uint32_t r = read32(), arr = read32(), i = read32();
+                out << "if(cells[" << idx(arr) << "].type == T_ARR) cells[" << idx(r) << "] = (*cells[" << idx(arr) << "].v_arr)[cells[" << idx(i) << "].v_int];\n";
+                break;
+            }
+            case 0x63: { // malloc
+                uint32_t r = read32(), sz = read32();
+                out << "cells[" << idx(r) << "].v_ptr = malloc(cells[" << idx(sz) << "].v_int);\n";
+                out << "cells[" << idx(r) << "].type = T_PTR;\n";
+                break;
+            }
+            case 0x64: { // free
+                uint32_t r = read32();
+                out << "if(cells[" << idx(r) << "].v_ptr) free(cells[" << idx(r) << "].v_ptr);\n";
+                out << "cells[" << idx(r) << "].v_ptr = nullptr;\n";
+                break;
+            }
 
                      // 0x70 - 0x7F: PLUGINS & FUNCS
             case 0x70: {

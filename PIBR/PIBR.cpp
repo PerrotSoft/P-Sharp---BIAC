@@ -112,7 +112,7 @@ public:
         // Ввод/Вывод
         else if (token == "print") {
             std::string name; iss >> name;
-            emit(0x50); emit32(getVar(name));
+            emit(0x50); emit32(getVar(name)); 
             emit(0x51); // Перенос строки
         }
         else if (token == "input") {
@@ -143,6 +143,18 @@ public:
             emit((uint8_t)libName.length());
             for (char c : libName) emit(c);
         }
+        else if (token == "get_info") {
+            std::string resVar;
+            iss >> resVar;
+            emit(0x61);
+            emit32(getVar(resVar));
+        }
+        else if (token == "system") {
+            std::string varName;
+            iss >> varName;
+            emit(0x60);
+            emit32(getVar(varName));
+        }
     }
 
     void compile(const std::string& source) {
@@ -152,7 +164,6 @@ public:
             compileLine(line);
         }
 
-        // Исправлено: использование классического итератора для совместимости
         for (auto it = pending_jumps.begin(); it != pending_jumps.end(); ++it) {
             uint32_t pos = it->first;
             std::string name = it->second;
@@ -170,27 +181,6 @@ public:
     std::vector<uint8_t> get() { return bin; }
 };
 
-class SysPlugin : public IPlugin {
-public:
-    std::string getName() override { return "Sys"; }
-    void execute(uint32_t cmd, uint32_t start_cell, PVM* vm) override {
-        if (vm == nullptr) return;
-        if (cmd == 1) {
-#ifdef _WIN32
-            system("cls");
-#else
-            system("clear");
-#endif
-        }
-        else if (cmd == 2) {
-            auto now = std::chrono::high_resolution_clock::now();
-            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
-            vm->cells[start_cell].v_int = ms;
-            vm->cells[start_cell].type = T_INT;
-        }
-    }
-};
-
 std::vector<std::string> get_libs(int argc, char* argv[]) {
     std::vector<std::string> libs;
     for (int i = 1; i < argc; i++) {
@@ -200,7 +190,16 @@ std::vector<std::string> get_libs(int argc, char* argv[]) {
     }
     return libs;
 }
-
+void loadPraLibraries(PVM& vm, std::ifstream& file) {
+    std::string libLine;
+    if (std::getline(file, libLine)) {
+        std::stringstream ss(libLine);
+        std::string lib;
+        while (ss >> lib) {
+            vm.loadLibrary(lib); 
+        }
+    }
+}
 int main(int argc, char* argv[]) {
 #ifdef _WIN32
     SetConsoleCP(65001);
@@ -230,7 +229,6 @@ int main(int argc, char* argv[]) {
             outfile.close();
 
             PVM vm(bytecode, 100000);
-            vm.loadPlugin(std::make_shared<SysPlugin>());
             for (size_t i = 0; i < libs_to_load.size(); ++i) vm.loadLibrary(libs_to_load[i]);
 
             std::cout << "--- Running PVM (Interpreter) ---" << std::endl;
@@ -239,33 +237,70 @@ int main(int argc, char* argv[]) {
         else if (mode == "-pbuild" && argc > 2) {
             std::ifstream infile(argv[2], std::ios::binary);
             if (!infile) return 1;
+
             std::vector<uint8_t> bytecode((std::istreambuf_iterator<char>(infile)), std::istreambuf_iterator<char>());
+            infile.close();
 
-            std::string outCppName = std::string(argv[2]).substr(0, std::string(argv[2]).find_last_of(".")) + ".cpp";
+            // Проверяем флаг --rpa
+            bool packMode = (argc > 3 && std::string(argv[3]) == "--rpa");
 
-            AOTCompiler aot;
-            // Исправлено: вызов с 3 аргументами, как в PRAC.hpp
-            aot.compile(bytecode, 100000, outCppName);
-            std::cout << "--- Done! AOT generated (Plugin loading in AOT is work-in-progress) ---" << std::endl;
+            if (packMode) {
+                // РЕЖИМ --rpa: Создаем .pra с заголовком библиотек
+                std::string outPraName = std::string(argv[2]).substr(0, std::string(argv[2]).find_last_of(".")) + ".pra";
+                std::ofstream outfile(outPraName, std::ios::binary);
+
+                // Записываем библиотеки из аргументов -l в первую строку
+                for (size_t i = 0; i < libs_to_load.size(); ++i) {
+                    outfile << libs_to_load[i] << (i == libs_to_load.size() - 1 ? "" : " ");
+                }
+                outfile << "\n"; // Конец строки библиотек
+
+                // Дописываем сам байт-код
+                outfile.write((char*)bytecode.data(), bytecode.size());
+                outfile.close();
+                std::cout << "--- Done! Compiled to .pra with embedded library list ---" << std::endl;
+            }
+            else {
+                // Обычная компиляция в .cpp
+                std::string outCppName = std::string(argv[2]).substr(0, std::string(argv[2]).find_last_of(".")) + ".cpp";
+                AOTCompiler aot;
+                aot.compile(bytecode, 100000, outCppName);
+                std::cout << "--- Done! AOT generated (.cpp) ---" << std::endl;
+            }
         }
         else {
             std::string filename = argv[1];
-            if (filename.find(".psrb") == std::string::npos) {
-                std::cerr << "Error: File must be a .psrb binary!" << std::endl;
+            if (filename.find(".psrb") == std::string::npos && filename.find(".pra") == std::string::npos) {
+                std::cerr << "Error: File must be a .psrb or .pra binary!" << std::endl;
                 return 1;
             }
 
             std::ifstream infile(filename, std::ios::binary);
             if (!infile) return 1;
 
-            std::vector<uint8_t> code((std::istreambuf_iterator<char>(infile)), std::istreambuf_iterator<char>());
+            if (filename.find(".pra") != std::string::npos) {
+                // Создаем VM и сначала читаем библиотеки из первой строки файла
+                PVM vm(std::vector<uint8_t>(), 100000); // Временная пустая VM
+                loadPraLibraries(vm, infile); // Читаем библиотеки
 
-            PVM vm(code, 100000);
-            vm.loadPlugin(std::make_shared<SysPlugin>());
-            for (size_t i = 0; i < libs_to_load.size(); ++i) vm.loadLibrary(libs_to_load[i]);
+                // Дочитываем остаток файла как байт-код
+                std::vector<uint8_t> code((std::istreambuf_iterator<char>(infile)), std::istreambuf_iterator<char>());
+                vm.setCode(code); // Метод для установки кода после создания (нужно добавить в PRAC.hpp)
 
-            std::cout << "--- Running PVM ---" << std::endl;
-            vm.run();
+                // Догружаем библиотеки из командной строки, если они есть
+                for (const auto& lib : libs_to_load) vm.loadLibrary(lib);
+
+                std::cout << "--- Running PVM (.pra) ---" << std::endl;
+                vm.run();
+            }
+            else {
+                // Стандартный .psrb
+                std::vector<uint8_t> code((std::istreambuf_iterator<char>(infile)), std::istreambuf_iterator<char>());
+                PVM vm(code, 100000);
+                for (const auto& lib : libs_to_load) vm.loadLibrary(lib);
+                std::cout << "--- Running PVM (.psrb) ---" << std::endl;
+                vm.run();
+            }
         }
     }
     else {

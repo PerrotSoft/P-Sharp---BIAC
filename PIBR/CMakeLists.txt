@@ -3,7 +3,7 @@
 #
 
 # Добавьте источник в исполняемый файл этого проекта.
-add_executable (PIBR "PIBR.cpp"       "p.cpp")
+add_executable (PIBR "PIBR.cpp")
 
 if (CMAKE_VERSION VERSION_GREATER 3.12)
   set_property(TARGET PIBR PROPERTY CXX_STANDARD 20)
