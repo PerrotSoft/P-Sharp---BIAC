@@ -17,7 +17,12 @@
 #include <unistd.h>
 typedef void* HMODULE;
 #endif
+#include <cstdint>
 
+#ifndef _WIN32
+#include <sys/mman.h>
+typedef uint64_t UINT64;
+#endif
 enum VarType { T_NULL, T_INT, T_FLOAT, T_STR, T_PTR, T_ARR };
 
 struct Cell {
@@ -81,21 +86,50 @@ public:
 
     void loadPlugin(std::shared_ptr<IPlugin> p) { plugins[p->getName()] = p; }
 
-    void loadLibrary(const std::string& path) {
+    void loadLibrary(std::string path) {
+        // Автоматическая коррекция расширения в зависимости от ОС
 #ifdef _WIN32
-        HMODULE hMod = LoadLibraryA(path.c_str());
-        if (hMod) {
-            CreatePluginFunc create = (CreatePluginFunc)GetProcAddress(hMod, "CreatePlugin");
+        if (path.find(".so") != std::string::npos) path.replace(path.find(".so"), 3, ".dll");
 #else
-        HMODULE hMod = dlopen(path.c_str(), RTLD_LAZY);
-        if (hMod) {
-            CreatePluginFunc create = (CreatePluginFunc)dlsym(hMod, "CreatePlugin");
+        if (path.find(".dll") != std::string::npos) path.replace(path.find(".dll"), 4, ".so");
+        if (path.substr(0, 2) != "./") path = "./" + path; // В Linux нужно указывать путь явно
 #endif
-            if (create) {
-                std::shared_ptr<IPlugin> p(create());
-                plugins[p->getName()] = p;
-                loaded_libs.push_back(hMod);
+
+        typedef IPlugin* (*CreatePluginFunc)();
+        IPlugin* externalPlugin = nullptr;
+
+#ifdef _WIN32
+        // --- Логика для Windows ---
+        HMODULE hLib = LoadLibraryA(path.c_str());
+        if (!hLib) {
+            std::cerr << "[PVM] Error: Could not load DLL: " << path << " (Code: " << GetLastError() << ")" << std::endl;
+            return;
+        }
+        CreatePluginFunc createFunc = (CreatePluginFunc)GetProcAddress(hLib, "create_plugin");
+#else
+        // --- Логика для Linux ---
+        void* hLib = dlopen(path.c_str(), RTLD_LAZY);
+        if (!hLib) {
+            std::cerr << "[PVM] Error: Could not load .so: " << dlerror() << std::endl;
+            return;
+        }
+        CreatePluginFunc createFunc = (CreatePluginFunc)dlsym(hLib, "create_plugin");
+#endif
+
+        if (createFunc) {
+            externalPlugin = createFunc();
+            if (externalPlugin) {
+                this->loadPlugin(std::shared_ptr<IPlugin>(externalPlugin));
+                std::cout << "[PVM] Loaded plugin: " << externalPlugin->getName() << " from " << path << std::endl;
             }
+        }
+        else {
+            std::cerr << "[PVM] Error: 'create_plugin' symbol not found in " << path << std::endl;
+#ifdef _WIN32
+            FreeLibrary(hLib);
+#else
+            dlclose(hLib);
+#endif
         }
     }
 
@@ -181,8 +215,18 @@ public:
         case 0x60: { uint32_t r = read32(), sz = read32(); cells[r].v_arr = new std::vector<Cell>(cells[sz].v_int); cells[r].type = T_ARR; cells[r].is_dyn = true; break; }
         case 0x61: { uint32_t arr = read32(), idx = read32(), val = read32(); if (cells[arr].type == T_ARR) (*cells[arr].v_arr)[cells[idx].v_int] = cells[val]; break; }
         case 0x62: { uint32_t r = read32(), arr = read32(), idx = read32(); if (cells[arr].type == T_ARR) cells[r] = (*cells[arr].v_arr)[cells[idx].v_int]; break; }
-        case 0x63: { uint32_t r = read32(), sz = read32(); cells[r].v_ptr = VirtualAlloc(NULL, cells[sz].v_int, MEM_COMMIT, PAGE_READWRITE); cells[r].type = T_PTR; break; }
-        case 0x64: { uint32_t r = read32(); if (cells[r].v_ptr) VirtualFree(cells[r].v_ptr, 0, MEM_RELEASE); cells[r].v_ptr = nullptr; break; }
+        case 0x63: {
+            uint32_t r = read32(), sz = read32();
+            cells[r].v_ptr = malloc(cells[sz].v_int);
+            cells[r].type = T_PTR;
+            break;
+        }
+        case 0x64: {
+            uint32_t r = read32();
+            if (cells[r].v_ptr) free(cells[r].v_ptr);
+            cells[r].v_ptr = nullptr;
+            break;
+        }
 
                  // 0x70 - 0x7F: PLUGINS
         case 0x70: {

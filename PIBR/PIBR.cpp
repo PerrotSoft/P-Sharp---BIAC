@@ -152,8 +152,10 @@ public:
             compileLine(line);
         }
 
-        // Линковка прыжков
-        for (auto const& [pos, name] : pending_jumps) {
+        // Исправлено: использование классического итератора для совместимости
+        for (auto it = pending_jumps.begin(); it != pending_jumps.end(); ++it) {
+            uint32_t pos = it->first;
+            std::string name = it->second;
             if (labels.count(name)) {
                 uint32_t addr = labels[name];
                 std::memcpy(&bin[pos], &addr, 4);
@@ -168,12 +170,11 @@ public:
     std::vector<uint8_t> get() { return bin; }
 };
 
-// --- Кроссплатформенный тестовый плагин ---
 class SysPlugin : public IPlugin {
 public:
     std::string getName() override { return "Sys"; }
     void execute(uint32_t cmd, uint32_t start_cell, PVM* vm) override {
-        if (vm == nullptr) return; // Защита от AOT вызовов
+        if (vm == nullptr) return;
         if (cmd == 1) {
 #ifdef _WIN32
             system("cls");
@@ -182,7 +183,6 @@ public:
 #endif
         }
         else if (cmd == 2) {
-            // Кроссплатформенный замер миллисекунд
             auto now = std::chrono::high_resolution_clock::now();
             auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
             vm->cells[start_cell].v_int = ms;
@@ -191,8 +191,17 @@ public:
     }
 };
 
+std::vector<std::string> get_libs(int argc, char* argv[]) {
+    std::vector<std::string> libs;
+    for (int i = 1; i < argc; i++) {
+        if (std::string(argv[i]) == "-l" && i + 1 < argc) {
+            libs.push_back(argv[i + 1]);
+        }
+    }
+    return libs;
+}
+
 int main(int argc, char* argv[]) {
-    // Включаем поддержку UTF-8 для Windows
 #ifdef _WIN32
     SetConsoleCP(65001);
     SetConsoleOutputCP(65001);
@@ -200,14 +209,13 @@ int main(int argc, char* argv[]) {
 
     if (argc > 1) {
         std::string mode = argv[1];
+        auto libs_to_load = get_libs(argc, argv);
 
-        // --- РЕЖИМ 1: ПРЯМАЯ КОМПИЛЯЦИЯ И ЗАПУСК (-pasm) ---
         if (mode == "-pasm" && argc > 2) {
-            std::ifstream infile(argv[2]);
-            if (!infile.is_open()) {
-                std::cerr << "Error: Could not open source file." << std::endl;
-                return 1;
-            }
+            std::string srcPath = argv[2];
+            std::ifstream infile(srcPath);
+            if (!infile.is_open()) return 1;
+
             std::stringstream buffer;
             buffer << infile.rdbuf();
             std::string source = buffer.str();
@@ -216,72 +224,55 @@ int main(int argc, char* argv[]) {
             compiler.compile(source);
             std::vector<uint8_t> bytecode = compiler.get();
 
-            std::string outName = argv[2];
-            size_t lastDot = outName.find_last_of(".");
-            if (lastDot != std::string::npos) outName = outName.substr(0, lastDot);
-            outName += ".psrb";
-
+            std::string outName = srcPath.substr(0, srcPath.find_last_of(".")) + ".psrb";
             std::ofstream outfile(outName, std::ios::binary);
             outfile.write((char*)bytecode.data(), bytecode.size());
             outfile.close();
 
-            std::cout << "--- Compiled to: " << outName << " ---" << std::endl;
-
             PVM vm(bytecode, 100000);
             vm.loadPlugin(std::make_shared<SysPlugin>());
+            for (size_t i = 0; i < libs_to_load.size(); ++i) vm.loadLibrary(libs_to_load[i]);
+
             std::cout << "--- Running PVM (Interpreter) ---" << std::endl;
             vm.run();
         }
-
-        // --- РЕЖИМ 2: AOT ТРАНСЛЯЦИЯ В C++ (-pbuild) ---
         else if (mode == "-pbuild" && argc > 2) {
             std::ifstream infile(argv[2], std::ios::binary);
-            if (!infile) {
-                std::cerr << "Error: Could not open bytecode file." << std::endl;
-                return 1;
-            }
-
+            if (!infile) return 1;
             std::vector<uint8_t> bytecode((std::istreambuf_iterator<char>(infile)), std::istreambuf_iterator<char>());
-            infile.close();
 
-            std::string outCppName = argv[2];
-            size_t lastDot = outCppName.find_last_of(".");
-            if (lastDot != std::string::npos) outCppName = outCppName.substr(0, lastDot);
-            outCppName += ".cpp";
-
-            std::cout << "--- Translating Bytecode to C++: " << outCppName << " ---" << std::endl;
+            std::string outCppName = std::string(argv[2]).substr(0, std::string(argv[2]).find_last_of(".")) + ".cpp";
 
             AOTCompiler aot;
+            // Исправлено: вызов с 3 аргументами, как в PRAC.hpp
             aot.compile(bytecode, 100000, outCppName);
-
-            std::cout << "--- Done! Use 'g++ " << outCppName << " -o program' to build binary ---" << std::endl;
+            std::cout << "--- Done! AOT generated (Plugin loading in AOT is work-in-progress) ---" << std::endl;
         }
-
-        // --- РЕЖИМ 3: ЗАПУСК ГОТОВОГО БАЙТ-КОДА (.psrb) ---
         else {
-            UINT64 vmm = 100000;
-            if (argc > 2) vmm = std::stoull(argv[2]);
-
-            std::ifstream infile(argv[1], std::ios::binary);
-            if (!infile) {
-                std::cerr << "Failed to open file: " << argv[1] << std::endl;
+            std::string filename = argv[1];
+            if (filename.find(".psrb") == std::string::npos) {
+                std::cerr << "Error: File must be a .psrb binary!" << std::endl;
                 return 1;
             }
+
+            std::ifstream infile(filename, std::ios::binary);
+            if (!infile) return 1;
+
             std::vector<uint8_t> code((std::istreambuf_iterator<char>(infile)), std::istreambuf_iterator<char>());
 
-            PVM vm(code, vmm);
+            PVM vm(code, 100000);
             vm.loadPlugin(std::make_shared<SysPlugin>());
+            for (size_t i = 0; i < libs_to_load.size(); ++i) vm.loadLibrary(libs_to_load[i]);
 
             std::cout << "--- Running PVM ---" << std::endl;
             vm.run();
         }
     }
     else {
-        std::cout << "ParrotSoft PIBR Multi-Toolchain\n";
-        std::cout << "Usage:\n";
-        std::cout << "  PIBR -pasm <file.pas>    (Compile and Run)\n";
-        std::cout << "  PIBR -pbuild <file.psrb> (Translate Bytecode to C++)\n";
-        std::cout << "  PIBR <file.psrb> [mem]   (Run in Virtual Machine)\n";
+        std::cout << "Usage:\n"
+            << "  PIBR -pasm <file.ps> [-l lib1.dll]\n"
+            << "  PIBR -pbuild <file.psrb>\n"
+            << "  PIBR <file.psrb> [-l lib1.dll]\n";
     }
     return 0;
 }
