@@ -236,36 +236,58 @@ int main(int argc, char* argv[]) {
         }
         else if (mode == "-pbuild" && argc > 2) {
             std::ifstream infile(argv[2], std::ios::binary);
-            if (!infile) return 1;
+            if (!infile) {
+                std::cerr << "Error: Could not open file " << argv[2] << std::endl;
+                return 1;
+            }
 
             std::vector<uint8_t> bytecode((std::istreambuf_iterator<char>(infile)), std::istreambuf_iterator<char>());
             infile.close();
 
-            // Проверяем флаг --rpa
-            bool packMode = (argc > 3 && std::string(argv[3]) == "--rpa");
+            // 1. Парсим параметры: ищем --rpa и размер памяти
+            bool packMode = false;
+            uint32_t mem_size = 100000; // Значение по умолчанию
+
+            for (int i = 3; i < argc; ++i) {
+                std::string arg = argv[i];
+                if (arg == "--rpa") {
+                    packMode = true;
+                }
+                else if (isdigit(arg[0])) {
+                    // Если аргумент начинается с цифры, считаем его размером памяти
+                    mem_size = (uint32_t)std::stoul(arg);
+                }
+            }
 
             if (packMode) {
-                // РЕЖИМ --rpa: Создаем .pra с заголовком библиотек
-                std::string outPraName = std::string(argv[2]).substr(0, std::string(argv[2]).find_last_of(".")) + ".pra";
-                std::ofstream outfile(outPraName, std::ios::binary);
+                // РЕЖИМ --rpa: Создаем .pra с заголовком библиотек для интерпретатора
+                std::string outPraName = std::string(argv[2]);
+                size_t dot = outPraName.find_last_of(".");
+                if (dot != std::string::npos) outPraName = outPraName.substr(0, dot);
+                outPraName += ".pra";
 
-                // Записываем библиотеки из аргументов -l в первую строку
+                std::ofstream outfile(outPraName, std::ios::binary);
                 for (size_t i = 0; i < libs_to_load.size(); ++i) {
                     outfile << libs_to_load[i] << (i == libs_to_load.size() - 1 ? "" : " ");
                 }
-                outfile << "\n"; // Конец строки библиотек
-
-                // Дописываем сам байт-код
+                outfile << "\n";
                 outfile.write((char*)bytecode.data(), bytecode.size());
                 outfile.close();
                 std::cout << "--- Done! Compiled to .pra with embedded library list ---" << std::endl;
             }
             else {
-                // Обычная компиляция в .cpp
-                std::string outCppName = std::string(argv[2]).substr(0, std::string(argv[2]).find_last_of(".")) + ".cpp";
+                // РЕЖИМ AOT: Генерируем .cpp код
+                std::string outCppName = std::string(argv[2]);
+                size_t dot = outCppName.find_last_of(".");
+                if (dot != std::string::npos) outCppName = outCppName.substr(0, dot);
+                outCppName += ".cpp";
+
                 AOTCompiler aot;
-                aot.compile(bytecode, 100000, outCppName);
-                std::cout << "--- Done! AOT generated (.cpp) ---" << std::endl;
+                // Передаем байткод, размер памяти и список библиотек для автоматической вставки в код
+                aot.compile(bytecode, mem_size, outCppName, libs_to_load);
+
+                std::cout << "--- Done! AOT generated (" << outCppName << ") with " << libs_to_load.size() << " plugins ---" << std::endl;
+                std::cout << "Initial memory size: " << mem_size << " cells." << std::endl;
             }
         }
         else {

@@ -91,7 +91,7 @@ public:
         if (path.find(".so") != std::string::npos) path.replace(path.find(".so"), 3, ".dll");
 #else
         if (path.find(".dll") != std::string::npos) path.replace(path.find(".dll"), 4, ".so");
-        if (path.substr(0, 2) != "./") path = "./" + path; // В Linux нужно указывать путь явно
+        if (path.substr(0, 2) != "./") path = "./" + path;
 #endif
 
         typedef IPlugin* (*CreatePluginFunc)();
@@ -281,35 +281,70 @@ class AOTCompiler {
     }
 
 public:
-    void compile(const std::vector<uint8_t>& bytecode, uint32_t mem_size, const std::string& outFilename) {
+    void compile(const std::vector<uint8_t>& bytecode, uint32_t mem_size, const std::string& outFilename, const std::vector<std::string>& libs_to_load) {
         code = bytecode;
         pc = 0;
         max_mem = mem_size;
 
-        // Заголовок файла
-        out << "#include <iostream>\n#include <vector>\n#include <string>\n#include <map>\n#include <cstdint>\n#include <memory>\n#include <windows.h>\n\n";
+        out << "#include <iostream>\n#include <vector>\n#include <string>\n#include <map>\n#include <cstdint>\n#include <memory>\n#include <cstdlib>\n#include <cstring>\n";
+
+        // ВАЖНО: Эти макросы должны быть в самом верху y.cpp
+        out << "#ifdef _WIN32\n"
+            << "  #include <windows.h>\n"
+            << "  #define LIB_LOAD(n) LoadLibraryA(n)\n"
+            << "  #define LIB_SYM(h, n) (void*)GetProcAddress((HMODULE)h, n)\n"
+            << "  #define LIB_FREE(h) FreeLibrary((HMODULE)h)\n"
+            << "#else\n"
+            << "  #include <dlfcn.h>\n"
+            << "  typedef void* HMODULE;\n"
+            << "  #define LIB_LOAD(n) dlopen(n, RTLD_LAZY)\n"
+            << "  #define LIB_SYM(h, n) dlsym(h, n)\n"
+            << "  #define LIB_FREE(h) dlclose(h)\n"
+            << "#endif\n\n";
+
         out << "enum VarType { T_NULL, T_INT, T_FLOAT, T_STR, T_PTR, T_ARR };\n";
         out << "struct Cell {\n"
             "    VarType type = T_NULL;\n"
             "    int64_t v_int = 0;\n"
             "    double v_float = 0.0;\n"
-            "    std::string v_str = \"\";\n"
+            "    char* v_str = nullptr;\n"
             "    void* v_ptr = nullptr;\n"
-            "    std::vector<Cell>* v_arr = nullptr;\n"
+            "    void* v_arr = nullptr;\n"
             "    bool is_dyn = false;\n"
-            "    void clear() { if(type == T_ARR && v_arr && is_dyn) delete v_arr; type = T_NULL; v_arr = nullptr; v_str = \"\"; is_dyn = false; v_ptr = nullptr; }\n"
+            "    void clear() {\n"
+            "        if(type == T_STR && v_str && is_dyn) free(v_str);\n"
+            "        if(type == T_ARR && v_arr && is_dyn) delete (std::vector<Cell>*)v_arr;\n"
+            "        if(type == T_PTR && v_ptr && is_dyn) free(v_ptr);\n"
+            "        type = T_NULL; v_arr = nullptr; v_str = nullptr; v_ptr = nullptr; is_dyn = false;\n"
+            "    }\n"
             "};\n\n";
 
-        out << "class IPlugin { public: virtual ~IPlugin() = default; virtual std::string getName() = 0; virtual void execute(uint32_t cmd, uint32_t sc, void* vm) = 0; };\n";
-        out << "typedef IPlugin* (*CreatePluginFunc)();\n\n";
+        out << "class PVM { public: std::vector<uint8_t> code; std::vector<Cell> cells; uint32_t pc; uint32_t sp; bool running; };\n";
+        out << "class IPlugin { public: virtual ~IPlugin() = default; virtual std::string getName() = 0; virtual void execute(uint32_t cmd, uint32_t sc, PVM* vm) = 0; };\n";
+        out << "typedef IPlugin* (*CreatePluginFunc)();\n";
 
         out << "int main() {\n";
         out << "    std::vector<Cell> cells(" << mem_size << ");\n";
         out << "    uint32_t sp = " << mem_size - 1 << ";\n";
         out << "    std::map<std::string, std::shared_ptr<IPlugin>> plugins;\n";
         out << "    std::map<uint32_t, uint32_t> func_table;\n";
-        out << "    std::vector<HMODULE> loaded_dlls;\n\n";
-
+        out << "    std::vector<HMODULE> loaded_dlls;\n";
+        out << "    PVM vm;\n";
+        out << "    vm.cells = cells;\n\n";
+        // 2. Генерация кода для автоматической загрузки переданных библиотек
+        for (const auto& libPath : libs_to_load) {
+            out << "    {\n"
+                << "        HMODULE h = LIB_LOAD(\"" << libPath << "\");\n"
+                << "        if(h) {\n"
+                << "            loaded_dlls.push_back(h);\n"
+                << "            CreatePluginFunc create = (CreatePluginFunc)LIB_SYM(h, \"create_plugin\");\n"
+                << "            if(create) {\n"
+                << "                auto pl = std::shared_ptr<IPlugin>(create());\n"
+                << "                plugins[pl->getName()] = pl;\n"
+                << "            } else { std::cerr << \"Failed to find create_plugin in " << libPath << "\" << std::endl; }\n"
+                << "        } else { std::cerr << \"Failed to load library: " << libPath << "\" << std::endl; }\n"
+                << "    }\n";
+        }
         while (pc < code.size()) {
             uint32_t addr = pc;
             uint8_t op = code[pc++];
@@ -337,14 +372,12 @@ public:
             case 0x16: out << "cells[" << idx(read32()) << "].v_int--;\n"; break;
             case 0x17: { uint32_t r = read32(), a = read32(); out << "cells[" << idx(r) << "].v_int = -cells[" << idx(a) << "].v_int; cells[" << idx(r) << "].type = T_INT;\n"; break; }
 
-                     // 0x20 - 0x2F: FLOAT MATH
             case 0x20: { uint32_t r = read32(), a = read32(), b = read32(); out << "cells[" << idx(r) << "].v_float = cells[" << idx(a) << "].v_float + cells[" << idx(b) << "].v_float; cells[" << idx(r) << "].type = T_FLOAT;\n"; break; }
             case 0x21: { uint32_t r = read32(), a = read32(), b = read32(); out << "cells[" << idx(r) << "].v_float = cells[" << idx(a) << "].v_float - cells[" << idx(b) << "].v_float; cells[" << idx(r) << "].type = T_FLOAT;\n"; break; }
             case 0x22: { uint32_t r = read32(), a = read32(), b = read32(); out << "cells[" << idx(r) << "].v_float = cells[" << idx(a) << "].v_float * cells[" << idx(b) << "].v_float; cells[" << idx(r) << "].type = T_FLOAT;\n"; break; }
             case 0x23: { uint32_t r = read32(), a = read32(), b = read32(); out << "if(cells[" << idx(b) << "].v_float != 0) cells[" << idx(r) << "].v_float = cells[" << idx(a) << "].v_float / cells[" << idx(b) << "].v_float; cells[" << idx(r) << "].type = T_FLOAT;\n"; break; }
             case 0x24: { uint32_t r = read32(), a = read32(); out << "cells[" << idx(r) << "].v_float = -cells[" << idx(a) << "].v_float; cells[" << idx(r) << "].type = T_FLOAT;\n"; break; }
 
-                     // 0x30 - 0x3F: LOGIC & BITWISE
             case 0x30: { uint32_t r = read32(), a = read32(), b = read32(); out << "cells[" << idx(r) << "].v_int = cells[" << idx(a) << "].v_int & cells[" << idx(b) << "].v_int; cells[" << idx(r) << "].type = T_INT;\n"; break; }
             case 0x31: { uint32_t r = read32(), a = read32(), b = read32(); out << "cells[" << idx(r) << "].v_int = cells[" << idx(a) << "].v_int | cells[" << idx(b) << "].v_int; cells[" << idx(r) << "].type = T_INT;\n"; break; }
             case 0x32: { uint32_t r = read32(), a = read32(), b = read32(); out << "cells[" << idx(r) << "].v_int = cells[" << idx(a) << "].v_int ^ cells[" << idx(b) << "].v_int; cells[" << idx(r) << "].type = T_INT;\n"; break; }
@@ -355,7 +388,6 @@ public:
             case 0x37: { uint32_t r = read32(), a = read32(), b = read32(); out << "cells[" << idx(r) << "].v_int = (cells[" << idx(a) << "].v_int > cells[" << idx(b) << "].v_int); cells[" << idx(r) << "].type = T_INT;\n"; break; }
             case 0x38: { uint32_t r = read32(), a = read32(), b = read32(); out << "cells[" << idx(r) << "].v_int = (cells[" << idx(a) << "].v_int < cells[" << idx(b) << "].v_int); cells[" << idx(r) << "].type = T_INT;\n"; break; }
 
-                     // 0x40 - 0x4F: VARS & CASTS
             case 0x40: { uint32_t r = read32(); out << "cells[" << idx(r) << "].v_int = " << read64() << "LL; cells[" << idx(r) << "].type = T_INT;\n"; break; }
             case 0x41: { uint32_t r = read32(); out << "cells[" << idx(r) << "].v_float = " << std::fixed << read_dbl() << "; cells[" << idx(r) << "].type = T_FLOAT;\n"; break; }
             case 0x42: {
@@ -370,24 +402,37 @@ public:
             case 0x47: { uint32_t r = read32(), s = read32(); out << "cells[" << idx(r) << "].v_int = cells[" << idx(s) << "].type; cells[" << idx(r) << "].type = T_INT; // TYPEOF\n"; break; }
             case 0x48: out << "cells[" << idx(read32()) << "].clear();\n"; break;
 
-                // 0x50 - 0x5F: I/O & STRINGS
             case 0x50: { uint32_t r = read32(); out << "if(cells[" << idx(r) << "].type==T_INT) std::cout<<cells[" << idx(r) << "].v_int; else if(cells[" << idx(r) << "].type==T_STR) std::cout<<cells[" << idx(r) << "].v_str; else if(cells[" << idx(r) << "].type==T_FLOAT) std::cout<<cells[" << idx(r) << "].v_float; std::cout.flush();\n"; break; }
             case 0x51: out << "std::cout << std::endl;\n"; break;
-            case 0x52: out << "std::cin >> cells[" << idx(read32()) << "].v_str; cells[" << idx(read32() - 0/*fix offset if needed*/) << "].type = T_STR;\n"; break;
+            case 0x52: out << "std::cin >> cells[" << idx(read32()) << "].v_str; cells[" << idx(read32() - 0) << "].type = T_STR;\n"; break;
             case 0x53: { uint32_t r = read32(), a = read32(), b = read32(); out << "cells[" << idx(r) << "].v_str = cells[" << idx(a) << "].v_str + cells[" << idx(b) << "].v_str; cells[" << idx(r) << "].type = T_STR;\n"; break; }
             case 0x54: { uint32_t r = read32(), a = read32(); out << "cells[" << idx(r) << "].v_int = cells[" << idx(a) << "].v_str.length(); cells[" << idx(r) << "].type = T_INT;\n"; break; }
             case 0x55: { uint32_t r = read32(), a = read32(), b = read32(); out << "cells[" << idx(r) << "].v_int = (cells[" << idx(a) << "].v_str == cells[" << idx(b) << "].v_str); cells[" << idx(r) << "].type = T_INT;\n"; break; }
 
-                     // 0x60 - 0x6F: ARRAYS & MEMORY
             case 0x60: { // system
                 uint32_t v = read32();
                 out << "if(cells[" << idx(v) << "].type == T_STR) system(cells[" << idx(v) << "].v_str.c_str());\n";
                 break;
             }
-            case 0x61: { // get_info
+            case 0x61: { // get_info (Генерация C++ макросов прямо в файл)
                 uint32_t v = read32();
-                out << "cells[" << idx(v) << "].v_str = \"Windows|Loader: PIBR v1.0|Brand: ParrotSoft\";\n";
-                out << "cells[" << idx(v) << "].type = T_STR;\n";
+                out << "{\n"
+                    << "    std::string info = \"\";\n"
+                    << "    #ifdef _WIN32\n"
+                    << "        info += \"Windows\";\n"
+                    << "    #elif __ANDROID__\n"
+                    << "        info += \"Android\";\n"
+                    << "    #elif __APPLE__\n"
+                    << "        info += \"macOS\";\n"
+                    << "    #elif __linux__\n"
+                    << "        info += \"Linux\";\n"
+                    << "    #else\n"
+                    << "        info += \"Unknown OS\";\n"
+                    << "    #endif\n"
+                    << "    info += \"|Loader: PIBR AOT|Brand: ParrotSoft\";\n"
+                    << "    cells[" << idx(v) << "].v_str = info;\n"
+                    << "    cells[" << idx(v) << "].type = T_STR;\n"
+                    << "}\n";
                 break;
             }
             case 0x62: { // arr_get
@@ -408,26 +453,37 @@ public:
                 break;
             }
 
-                     // 0x70 - 0x7F: PLUGINS & FUNCS
             case 0x70: {
-                uint8_t len = code[pc++]; std::string name((char*)&code[pc], len); pc += len;
-                uint32_t cmd = read32(), sc = read32();
-                out << "if(plugins.count(\"" << name << "\")) plugins[\"" << name << "\"]->execute(" << cmd << ", " << sc << ", nullptr/*vm_ctx*/);\n"; break;
+                uint8_t len = code[pc++];
+                std::string name((char*)&code[pc], len);
+                pc += len;
+                uint32_t cmd = read32();
+                uint32_t sc = read32();
+                out << "    vm.cells = cells;if(plugins.count(\"" << name << "\")) "
+                    << "plugins[\"" << name << "\"]->execute(" << cmd << ", " << sc << ", &vm); "
+                    << "else std::cerr << \"Plugin " << name << " not found\" << std::endl;\n";
+                break;
             }
             case 0x71: { uint32_t id = read32(), addr_f = read32(); out << "func_table[" << id << "] = " << addr_f << "; // DEF_FUNC\n"; break; }
             case 0x72: {
                 uint32_t id = read32();
                 out << "if(func_table.count(" << id << ")) { cells[--sp].v_int = " << pc << "; cells[sp].type = T_INT; "
                     << "uint32_t target = func_table[" << id << "]; ";
-                // Здесь в AOT используется костыль jump table через switch в RET, либо нужен динамический jump.
-                // Для простоты AOT функции обычно разворачиваются через метки.
                 out << "/* Jump to dynamic target is complex in AOT */ }\n"; break;
             }
             default: out << "// Unknown OP " << (int)op << "\n"; break;
             }
         }
+
+        // Кроссплатформенная очистка памяти и библиотек в конце программы
         out << "    // Cleanup\n    for(auto& c : cells) c.clear();\n";
-        out << "    for(HMODULE h : loaded_dlls) FreeLibrary(h);\n";
+        out << "    for(HMODULE h : loaded_dlls) {\n"
+            << "#ifdef _WIN32\n"
+            << "        FreeLibrary(h);\n"
+            << "#else\n"
+            << "        dlclose(h);\n"
+            << "#endif\n"
+            << "    }\n";
         out << "    return 0;\n}\n";
 
         std::ofstream f(outFilename);
