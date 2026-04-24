@@ -1,9 +1,11 @@
 ﻿#include "PRAC.hpp" // Включаем определения из PRAC.hpp
+#include <chrono>   // Для кроссплатформенного замера времени
+
 class PassonCompiler {
     std::vector<uint8_t> bin;
     std::map<std::string, uint32_t> vars;
-    std::map<std::string, uint32_t> labels;         
-    std::map<uint32_t, std::string> pending_jumps;  
+    std::map<std::string, uint32_t> labels;
+    std::map<uint32_t, std::string> pending_jumps;
     uint32_t next_var = 0;
 
     uint32_t getVar(const std::string& name) {
@@ -23,10 +25,12 @@ public:
 
         if (token.empty() || token[0] == '#') return;
 
+        // Метки
         if (token[0] == ':') {
             labels[token.substr(1)] = (uint32_t)bin.size();
             return;
         }
+
         std::map<std::string, uint32_t> func_names;
         uint32_t next_func_id = 1;
 
@@ -47,13 +51,14 @@ public:
             emit32(func_names[fName]);
         }
         else if (token == "endfunc") {
-            emit(0x06); // RET (инструкция возврата)
+            emit(0x06); // RET
         }
-        if (token == "var") {
+        // Переменные
+        else if (token == "var") {
             std::string name, eq, val;
             iss >> name >> eq;
             std::getline(iss, val);
-            val.erase(0, val.find_first_not_of(" \t")); 
+            val.erase(0, val.find_first_not_of(" \t"));
 
             uint32_t v = getVar(name);
             if (val[0] == '"') {
@@ -71,22 +76,23 @@ public:
                 emit(0x40); emit32(v); emit64(std::stoll(val));
             }
         }
+        // Сравнение
         else if (token == "cmp") {
             std::string a, op_sign, b, arrow, res;
             iss >> a >> op_sign >> b >> arrow >> res;
-            if (op_sign == "==") emit(0x55);
+            if (op_sign == "==") emit(0x36); // Используем 0x36 для INT сравнения
             else if (op_sign == ">") emit(0x37);
             else if (op_sign == "<") emit(0x38);
-
             emit32(getVar(res)); emit32(getVar(a)); emit32(getVar(b));
         }
+        // Условия и прыжки
         else if (token == "if") {
             std::string res_var, go_token, label_name;
             iss >> res_var >> go_token >> label_name;
-            emit(0x04);
+            emit(0x04); // JNZ (Прыжок, если не 0)
             emit32(getVar(res_var));
             pending_jumps[(uint32_t)bin.size()] = label_name;
-            emit32(0); 
+            emit32(0);
         }
         else if (token == "goto") {
             std::string label_name; iss >> label_name;
@@ -94,15 +100,26 @@ public:
             pending_jumps[(uint32_t)bin.size()] = label_name;
             emit32(0);
         }
-        else if (token == "add") {
-            std::string a, b, res; iss >> a >> b >> res;
-            emit(0x10); emit32(getVar(res)); emit32(getVar(a)); emit32(getVar(b));
-        }
+        // Математика
+        else if (token == "add") { std::string a, b, r; iss >> a >> b >> r; emit(0x10); emit32(getVar(r)); emit32(getVar(a)); emit32(getVar(b)); }
+        else if (token == "sub") { std::string a, b, r; iss >> a >> b >> r; emit(0x11); emit32(getVar(r)); emit32(getVar(a)); emit32(getVar(b)); }
+        else if (token == "mul") { std::string a, b, r; iss >> a >> b >> r; emit(0x12); emit32(getVar(r)); emit32(getVar(a)); emit32(getVar(b)); }
+        else if (token == "div") { std::string a, b, r; iss >> a >> b >> r; emit(0x13); emit32(getVar(r)); emit32(getVar(a)); emit32(getVar(b)); }
+        else if (token == "mod") { std::string a, b, r; iss >> a >> b >> r; emit(0x14); emit32(getVar(r)); emit32(getVar(a)); emit32(getVar(b)); }
+        else if (token == "inc") { std::string a; iss >> a; emit(0x15); emit32(getVar(a)); }
+        else if (token == "dec") { std::string a; iss >> a; emit(0x16); emit32(getVar(a)); }
+
+        // Ввод/Вывод
         else if (token == "print") {
             std::string name; iss >> name;
             emit(0x50); emit32(getVar(name));
-            emit(0x51);
+            emit(0x51); // Перенос строки
         }
+        else if (token == "input") {
+            std::string name; iss >> name;
+            emit(0x52); emit32(getVar(name));
+        }
+        // Плагины и Память
         else if (token == "plugin") {
             std::string pName, cmd, arg; iss >> pName >> cmd >> arg;
             emit(0x70);
@@ -110,15 +127,11 @@ public:
             for (char c : pName) emit(c);
             emit32(std::stoi(cmd)); emit32(getVar(arg));
         }
-        else if (token == "cast") { 
+        else if (token == "cast") {
             std::string name, type_goal; iss >> name >> type_goal;
             if (type_goal == "int") emit(0x45);
             else if (type_goal == "str") emit(0x46);
             emit32(getVar(name));
-        }
-        else if (token == "input") {
-            std::string name; iss >> name;
-            emit(0x52); emit32(getVar(name));
         }
         else if (token == "typeof") {
             std::string res, target; iss >> res >> target;
@@ -126,7 +139,6 @@ public:
         }
         else if (token == "import") {
             std::string libName; iss >> libName;
-            // В реальности это можно сделать через специальную инструкцию VM 0x73
             emit(0x73);
             emit((uint8_t)libName.length());
             for (char c : libName) emit(c);
@@ -140,32 +152,52 @@ public:
             compileLine(line);
         }
 
+        // Линковка прыжков
         for (auto const& [pos, name] : pending_jumps) {
             if (labels.count(name)) {
                 uint32_t addr = labels[name];
                 std::memcpy(&bin[pos], &addr, 4);
             }
+            else {
+                std::cerr << "Warning: Label not found -> " << name << "\n";
+            }
         }
-        emit(0x00); 
+        emit(0x00); // HALT
     }
 
     std::vector<uint8_t> get() { return bin; }
 };
 
+// --- Кроссплатформенный тестовый плагин ---
 class SysPlugin : public IPlugin {
 public:
     std::string getName() override { return "Sys"; }
     void execute(uint32_t cmd, uint32_t start_cell, PVM* vm) override {
+        if (vm == nullptr) return; // Защита от AOT вызовов
         if (cmd == 1) {
+#ifdef _WIN32
             system("cls");
+#else
+            system("clear");
+#endif
         }
         else if (cmd == 2) {
-            vm->cells[start_cell].v_int = GetTickCount64();
+            // Кроссплатформенный замер миллисекунд
+            auto now = std::chrono::high_resolution_clock::now();
+            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+            vm->cells[start_cell].v_int = ms;
             vm->cells[start_cell].type = T_INT;
         }
     }
 };
+
 int main(int argc, char* argv[]) {
+    // Включаем поддержку UTF-8 для Windows
+#ifdef _WIN32
+    SetConsoleCP(65001);
+    SetConsoleOutputCP(65001);
+#endif
+
     if (argc > 1) {
         std::string mode = argv[1];
 
@@ -184,7 +216,6 @@ int main(int argc, char* argv[]) {
             compiler.compile(source);
             std::vector<uint8_t> bytecode = compiler.get();
 
-            // Сохраняем .psrb
             std::string outName = argv[2];
             size_t lastDot = outName.find_last_of(".");
             if (lastDot != std::string::npos) outName = outName.substr(0, lastDot);
@@ -196,10 +227,9 @@ int main(int argc, char* argv[]) {
 
             std::cout << "--- Compiled to: " << outName << " ---" << std::endl;
 
-            // Сразу запускаем в VM
             PVM vm(bytecode, 100000);
             vm.loadPlugin(std::make_shared<SysPlugin>());
-            std::cout << "--- Running PVM ---" << std::endl;
+            std::cout << "--- Running PVM (Interpreter) ---" << std::endl;
             vm.run();
         }
 
@@ -211,7 +241,6 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
 
-            // Читаем весь байт-код
             std::vector<uint8_t> bytecode((std::istreambuf_iterator<char>(infile)), std::istreambuf_iterator<char>());
             infile.close();
 
@@ -223,10 +252,9 @@ int main(int argc, char* argv[]) {
             std::cout << "--- Translating Bytecode to C++: " << outCppName << " ---" << std::endl;
 
             AOTCompiler aot;
-            // Используем стандартный размер памяти 100000, если не указано иное
             aot.compile(bytecode, 100000, outCppName);
 
-            std::cout << "--- Done! Use 'g++ " << outCppName << " -o program.exe' to build binary ---" << std::endl;
+            std::cout << "--- Done! Use 'g++ " << outCppName << " -o program' to build binary ---" << std::endl;
         }
 
         // --- РЕЖИМ 3: ЗАПУСК ГОТОВОГО БАЙТ-КОДА (.psrb) ---
