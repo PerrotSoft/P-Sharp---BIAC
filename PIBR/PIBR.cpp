@@ -207,13 +207,10 @@ void loadPraLibraries(PVM& vm, std::ifstream& file) {
 }
 bool hasGUI() {
 #ifdef _WIN32
-    // На Windows консоль почти всегда имеет доступ к GUI, 
-    // но можно проверить дескриптор окна.
     return GetConsoleWindow() != NULL;
 #elif defined(__ANDROID__)
     return false;
 #else
-    // На Linux проверяем переменные сессии
     return std::getenv("DISPLAY") != NULL || std::getenv("WAYLAND_DISPLAY") != NULL;
 #endif
 }
@@ -246,10 +243,8 @@ std::string openSaveDialog() {
     std::cout << "Enter full path to save: ";
     std::getline(std::cin, path);
 #else
-    // Linux (Zenity)
     char buffer[128];
     std::string result = "";
-    // Проверяем, установлен ли zenity в системе перед вызовом
     if (system("command -v zenity > /dev/null 2>&1") == 0) {
         FILE* pipe = popen("zenity --file-selection --save --confirm-overwrite 2>/dev/null", "r");
         if (pipe) {
