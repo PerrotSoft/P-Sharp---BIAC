@@ -1,5 +1,9 @@
 ﻿#include "PRAC.hpp" // Включаем определения из PRAC.hpp
 #include <chrono>   // Для кроссплатформенного замера времени
+#ifdef _WIN32
+#include <windows.h>
+#include <commdlg.h>
+#endif
 
 class PassonCompiler {
     std::vector<uint8_t> bin;
@@ -190,16 +194,200 @@ std::vector<std::string> get_libs(int argc, char* argv[]) {
     }
     return libs;
 }
+
 void loadPraLibraries(PVM& vm, std::ifstream& file) {
     std::string libLine;
     if (std::getline(file, libLine)) {
         std::stringstream ss(libLine);
         std::string lib;
         while (ss >> lib) {
-            vm.loadLibrary(lib); 
+            vm.loadLibrary(lib);
         }
     }
 }
+bool hasGUI() {
+#ifdef _WIN32
+    // На Windows консоль почти всегда имеет доступ к GUI, 
+    // но можно проверить дескриптор окна.
+    return GetConsoleWindow() != NULL;
+#elif defined(__ANDROID__)
+    return false;
+#else
+    // На Linux проверяем переменные сессии
+    return std::getenv("DISPLAY") != NULL || std::getenv("WAYLAND_DISPLAY") != NULL;
+#endif
+}
+
+std::string openSaveDialog() {
+    std::string path = "";
+
+    if (!hasGUI()) {
+        std::cout << "GUI not detected. Enter full path to save: ";
+        std::getline(std::cin, path);
+        return path;
+    }
+
+#ifdef _WIN32
+    char szFile[260] = { 0 };
+    OPENFILENAMEA ofn;
+    ZeroMemory(&ofn, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = NULL;
+    ofn.lpstrFile = szFile;
+    ofn.nMaxFile = sizeof(szFile);
+    ofn.lpstrFilter = "All Files\0*.*\0Passon Script\0*.ps\0Compiled Passon\0*.psrb\0";
+    ofn.nFilterIndex = 1;
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
+
+    if (GetSaveFileNameA(&ofn)) {
+        path = szFile;
+    }
+#elif defined(__ANDROID__)
+    std::cout << "Enter full path to save: ";
+    std::getline(std::cin, path);
+#else
+    // Linux (Zenity)
+    char buffer[128];
+    std::string result = "";
+    // Проверяем, установлен ли zenity в системе перед вызовом
+    if (system("command -v zenity > /dev/null 2>&1") == 0) {
+        FILE* pipe = popen("zenity --file-selection --save --confirm-overwrite 2>/dev/null", "r");
+        if (pipe) {
+            while (fgets(buffer, sizeof(buffer), pipe) != NULL) result += buffer;
+            pclose(pipe);
+            if (!result.empty() && result.back() == '\n') result.pop_back();
+            path = result;
+        }
+    }
+
+    if (path.empty()) {
+        std::cout << "Zenity failed or cancelled. Enter path manually: ";
+        std::getline(std::cin, path);
+    }
+#endif
+    return path;
+}
+int processAction(int argc, char* argv[]) {
+    if (argc < 2) return -1;
+
+    std::string mode = argv[1];
+    auto libs_to_load = get_libs(argc, argv);
+
+    if (mode == "-pasm" && argc > 2) {
+        std::string srcPath = argv[2];
+        std::ifstream infile(srcPath);
+        if (!infile.is_open()) return 1;
+
+        std::stringstream buffer;
+        buffer << infile.rdbuf();
+
+        PassonCompiler compiler;
+        compiler.compile(buffer.str());
+        std::vector<uint8_t> bytecode = compiler.get();
+
+        std::string outName = srcPath.substr(0, srcPath.find_last_of(".")) + ".psrb";
+        std::ofstream outfile(outName, std::ios::binary);
+        outfile.write((char*)bytecode.data(), bytecode.size());
+        outfile.close();
+
+        PVM vm(bytecode, 100000);
+        for (size_t i = 0; i < libs_to_load.size(); ++i) {
+            vm.loadLibrary(libs_to_load[i]);
+        }
+
+        std::cout << "--- Running PVM (Interpreter) ---" << std::endl;
+        vm.run();
+        return 0;
+    }
+
+    if (mode == "-pbuild" && argc > 2) {
+        std::ifstream infile(argv[2], std::ios::binary);
+        if (!infile) {
+            std::cerr << "Error: Could not open file " << argv[2] << std::endl;
+            return 1;
+        }
+
+        std::vector<uint8_t> bytecode((std::istreambuf_iterator<char>(infile)), std::istreambuf_iterator<char>());
+        infile.close();
+
+        bool packMode = false;
+        uint32_t mem_size = 100000;
+
+        for (int i = 3; i < argc; ++i) {
+            std::string arg = argv[i];
+            if (arg == "--rpa") {
+                packMode = true;
+            }
+            else if (isdigit(arg[0])) {
+                mem_size = (uint32_t)std::stoul(arg);
+            }
+        }
+
+        if (packMode) {
+            std::string outPraName = std::string(argv[2]);
+            size_t dot = outPraName.find_last_of(".");
+            if (dot != std::string::npos) outPraName = outPraName.substr(0, dot);
+            outPraName += ".pra";
+
+            std::ofstream outfile(outPraName, std::ios::binary);
+            for (size_t i = 0; i < libs_to_load.size(); ++i) {
+                outfile << libs_to_load[i] << (i == libs_to_load.size() - 1 ? "" : " ");
+            }
+            outfile << "\n";
+            outfile.write((char*)bytecode.data(), bytecode.size());
+            outfile.close();
+            std::cout << "--- Done! Compiled to .pra with embedded library list ---" << std::endl;
+        }
+        else {
+            std::string outCppName = std::string(argv[2]);
+            size_t dot = outCppName.find_last_of(".");
+            if (dot != std::string::npos) outCppName = outCppName.substr(0, dot);
+            outCppName += ".cpp";
+
+            AOTCompiler aot;
+            aot.compile(bytecode, mem_size, outCppName, libs_to_load);
+
+            std::cout << "--- Done! AOT generated (" << outCppName << ") with " << libs_to_load.size() << " plugins ---" << std::endl;
+            std::cout << "Initial memory size: " << mem_size << " cells." << std::endl;
+        }
+        return 0;
+    }
+
+    std::string filename = argv[1];
+    if (filename.find(".psrb") == std::string::npos && filename.find(".pra") == std::string::npos) {
+        std::cerr << "Error: File must be a .psrb or .pra binary!" << std::endl;
+        return 1;
+    }
+
+    std::ifstream infile(filename, std::ios::binary);
+    if (!infile) return 1;
+
+    if (filename.find(".pra") != std::string::npos) {
+        PVM vm(std::vector<uint8_t>(), 100000);
+        loadPraLibraries(vm, infile);
+
+        std::vector<uint8_t> code((std::istreambuf_iterator<char>(infile)), std::istreambuf_iterator<char>());
+        vm.setCode(code);
+
+        for (const auto& lib : libs_to_load) {
+            vm.loadLibrary(lib);
+        }
+
+        std::cout << "--- Running PVM (.pra) ---" << std::endl;
+        vm.run();
+    }
+    else {
+        std::vector<uint8_t> code((std::istreambuf_iterator<char>(infile)), std::istreambuf_iterator<char>());
+        PVM vm(code, 100000);
+        for (const auto& lib : libs_to_load) {
+            vm.loadLibrary(lib);
+        }
+        std::cout << "--- Running PVM (.psrb) ---" << std::endl;
+        vm.run();
+    }
+    return 0;
+}
+
 int main(int argc, char* argv[]) {
 #ifdef _WIN32
     SetConsoleCP(65001);
@@ -207,129 +395,80 @@ int main(int argc, char* argv[]) {
 #endif
 
     if (argc > 1) {
-        std::string mode = argv[1];
-        auto libs_to_load = get_libs(argc, argv);
+        return processAction(argc, argv);
+    }
 
-        if (mode == "-pasm" && argc > 2) {
-            std::string srcPath = argv[2];
-            std::ifstream infile(srcPath);
-            if (!infile.is_open()) return 1;
+    std::cout << "--- PIBR Interactive Console (parrotsoft) ---" << std::endl;
+    std::cout << "Type 'Help' for info or 'Exit' to close." << std::endl;
 
-            std::stringstream buffer;
-            buffer << infile.rdbuf();
-            std::string source = buffer.str();
+    std::string input;
+    while (true) {
+        std::cout << ">> ";
+        std::getline(std::cin, input);
+        if (input.empty()) continue;
+
+        if (input == "Exit") break;
+
+        if (input == "Help") {
+            std::cout << "Commands:\n  -pasm <file.ps> [-l lib.dll]\n  -pbuild <file.psrb> [--rpa] [mem_size]\n  <file.psrb/pra> [-l lib.dll]\n  Run\n  Exit\n";
+            continue;
+        }
+
+        if (input == "Run") {
+            std::cout << "Enter your code (type 'END' on a new line to finish):\n";
+            std::string line, fullCode;
+            while (std::getline(std::cin, line) && line != "END") {
+                fullCode += line + "\n";
+            }
 
             PassonCompiler compiler;
-            compiler.compile(source);
+            compiler.compile(fullCode);
             std::vector<uint8_t> bytecode = compiler.get();
 
-            std::string outName = srcPath.substr(0, srcPath.find_last_of(".")) + ".psrb";
-            std::ofstream outfile(outName, std::ios::binary);
-            outfile.write((char*)bytecode.data(), bytecode.size());
-            outfile.close();
-
             PVM vm(bytecode, 100000);
-            for (size_t i = 0; i < libs_to_load.size(); ++i) vm.loadLibrary(libs_to_load[i]);
-
-            std::cout << "--- Running PVM (Interpreter) ---" << std::endl;
+            std::cout << "--- Execution Start ---" << std::endl;
             vm.run();
+            std::cout << "\n--- Execution Finished ---" << std::endl;
+
+            std::cout << "\nSave results?\n1. Original (.ps) + Compiled (.psrb)\n2. Only Compiled (.psrb)\n3. Only Original (.ps)\n4. Skip\n>> ";
+            std::string choice;
+            std::getline(std::cin, choice);
+
+            if (choice == "1" || choice == "2" || choice == "3") {
+                std::string savePath = openSaveDialog();
+                if (!savePath.empty()) {
+                    std::string base = savePath;
+                    size_t dot = base.find_last_of(".");
+                    if (dot != std::string::npos) base = base.substr(0, dot);
+
+                    if (choice == "1" || choice == "3") {
+                        std::ofstream f(base + ".ps");
+                        f << fullCode;
+                        f.close();
+                    }
+                    if (choice == "1" || choice == "2") {
+                        std::ofstream f(base + ".psrb", std::ios::binary);
+                        f.write((char*)bytecode.data(), bytecode.size());
+                        f.close();
+                    }
+                    std::cout << "Saved to: " << base << ".*" << std::endl;
+                }
+            }
+            continue;
         }
-        else if (mode == "-pbuild" && argc > 2) {
-            std::ifstream infile(argv[2], std::ios::binary);
-            if (!infile) {
-                std::cerr << "Error: Could not open file " << argv[2] << std::endl;
-                return 1;
-            }
 
-            std::vector<uint8_t> bytecode((std::istreambuf_iterator<char>(infile)), std::istreambuf_iterator<char>());
-            infile.close();
+        std::stringstream ss(input);
+        std::string arg;
+        std::vector<std::string> fake_args = { "PIBR" };
+        while (ss >> arg) fake_args.push_back(arg);
 
-            // 1. Парсим параметры: ищем --rpa и размер памяти
-            bool packMode = false;
-            uint32_t mem_size = 100000; // Значение по умолчанию
+        std::vector<char*> c_args;
+        for (auto& s : fake_args) c_args.push_back(s.data());
 
-            for (int i = 3; i < argc; ++i) {
-                std::string arg = argv[i];
-                if (arg == "--rpa") {
-                    packMode = true;
-                }
-                else if (isdigit(arg[0])) {
-                    // Если аргумент начинается с цифры, считаем его размером памяти
-                    mem_size = (uint32_t)std::stoul(arg);
-                }
-            }
-
-            if (packMode) {
-                // РЕЖИМ --rpa: Создаем .pra с заголовком библиотек для интерпретатора
-                std::string outPraName = std::string(argv[2]);
-                size_t dot = outPraName.find_last_of(".");
-                if (dot != std::string::npos) outPraName = outPraName.substr(0, dot);
-                outPraName += ".pra";
-
-                std::ofstream outfile(outPraName, std::ios::binary);
-                for (size_t i = 0; i < libs_to_load.size(); ++i) {
-                    outfile << libs_to_load[i] << (i == libs_to_load.size() - 1 ? "" : " ");
-                }
-                outfile << "\n";
-                outfile.write((char*)bytecode.data(), bytecode.size());
-                outfile.close();
-                std::cout << "--- Done! Compiled to .pra with embedded library list ---" << std::endl;
-            }
-            else {
-                // РЕЖИМ AOT: Генерируем .cpp код
-                std::string outCppName = std::string(argv[2]);
-                size_t dot = outCppName.find_last_of(".");
-                if (dot != std::string::npos) outCppName = outCppName.substr(0, dot);
-                outCppName += ".cpp";
-
-                AOTCompiler aot;
-                // Передаем байткод, размер памяти и список библиотек для автоматической вставки в код
-                aot.compile(bytecode, mem_size, outCppName, libs_to_load);
-
-                std::cout << "--- Done! AOT generated (" << outCppName << ") with " << libs_to_load.size() << " plugins ---" << std::endl;
-                std::cout << "Initial memory size: " << mem_size << " cells." << std::endl;
-            }
-        }
-        else {
-            std::string filename = argv[1];
-            if (filename.find(".psrb") == std::string::npos && filename.find(".pra") == std::string::npos) {
-                std::cerr << "Error: File must be a .psrb or .pra binary!" << std::endl;
-                return 1;
-            }
-
-            std::ifstream infile(filename, std::ios::binary);
-            if (!infile) return 1;
-
-            if (filename.find(".pra") != std::string::npos) {
-                // Создаем VM и сначала читаем библиотеки из первой строки файла
-                PVM vm(std::vector<uint8_t>(), 100000); // Временная пустая VM
-                loadPraLibraries(vm, infile); // Читаем библиотеки
-
-                // Дочитываем остаток файла как байт-код
-                std::vector<uint8_t> code((std::istreambuf_iterator<char>(infile)), std::istreambuf_iterator<char>());
-                vm.setCode(code); // Метод для установки кода после создания (нужно добавить в PRAC.hpp)
-
-                // Догружаем библиотеки из командной строки, если они есть
-                for (const auto& lib : libs_to_load) vm.loadLibrary(lib);
-
-                std::cout << "--- Running PVM (.pra) ---" << std::endl;
-                vm.run();
-            }
-            else {
-                // Стандартный .psrb
-                std::vector<uint8_t> code((std::istreambuf_iterator<char>(infile)), std::istreambuf_iterator<char>());
-                PVM vm(code, 100000);
-                for (const auto& lib : libs_to_load) vm.loadLibrary(lib);
-                std::cout << "--- Running PVM (.psrb) ---" << std::endl;
-                vm.run();
-            }
+        if (processAction((int)c_args.size(), c_args.data()) != 0) {
+            std::cout << "Unknown command or error." << std::endl;
         }
     }
-    else {
-        std::cout << "Usage:\n"
-            << "  PIBR -pasm <file.ps> [-l lib1.dll]\n"
-            << "  PIBR -pbuild <file.psrb>\n"
-            << "  PIBR <file.psrb> [-l lib1.dll]\n";
-    }
+
     return 0;
 }

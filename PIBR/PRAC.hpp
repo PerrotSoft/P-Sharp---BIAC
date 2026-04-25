@@ -192,7 +192,7 @@ public:
             if (cells[r].type == T_INT) std::cout << cells[r].v_int;
             else if (cells[r].type == T_STR) std::cout << cells[r].v_str;
             else if (cells[r].type == T_FLOAT) std::cout << cells[r].v_float;
-            std::cout.flush(); 
+            std::cout.flush();
             break;
         }
         case 0x51: { std::cout << std::endl; break; }
@@ -207,7 +207,7 @@ public:
             }
             break;
         }
-        case 0x61: { 
+        case 0x61: {
             uint32_t v = read32();
             std::string info = "";
 
@@ -219,8 +219,8 @@ public:
             info += "Unknown OS";
 #endif
 
-            info += "|Loader: PIBR v1.0"; 
-            info += "|Brand: ParrotSoft"; 
+            info += "|Loader: PIBR v1.0";
+            info += "|Brand: ParrotSoft";
 
             cells[v].v_str = info;
             cells[v].type = T_STR;
