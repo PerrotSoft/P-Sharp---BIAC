@@ -369,14 +369,20 @@ int processAction(int argc, char* argv[]) {
         std::string srcPath = argv[2];
         std::ifstream infile(srcPath);
         if (!infile.is_open()) return 1;
-
+        int opt_level = 0;
+        for (int i = 1; i < argc; i++) {
+            std::string arg = argv[i];
+            if (arg == "-O" && i + 1 < argc) {
+                opt_level = std::stoi(argv[i + 1]);
+            }
+        }
         std::stringstream buffer;
         buffer << infile.rdbuf();
 
         PassonCompiler compiler;
-        compiler.compile(buffer.str());
+        compiler.compile(buffer.str(), opt_level);
         std::vector<uint8_t> bytecode = compiler.get();
-
+        
         std::string outName = srcPath.substr(0, srcPath.find_last_of(".")) + ".psrb";
         std::ofstream outfile(outName, std::ios::binary);
         outfile.write((char*)bytecode.data(), bytecode.size());
