@@ -1,0 +1,142 @@
+# --- Test script for Passon (ParrotSoft) ---
+pragma once
+
+# 1. Preprocessor Test
+define VERSION 1
+define TEST_VAL 100
+
+var ver = VERSION
+print "--- Preprocessor Test ---"
+print "Version:"
+print ver
+
+# 2. Integer Arithmetic
+print "--- Arithmetic Test (INT) ---"
+var a = 10
+var b = 5
+var res = 0
+
+add a b res
+print "10 + 5 ="
+print res
+
+sub a b res
+print "10 - 5 ="
+print res
+
+mul a b res
+print "10 * 5 ="
+print res
+
+div a b res
+print "10 / 5 ="
+print res
+
+mod a b res
+print "10 % 5 ="
+print res
+
+inc a
+print "10++ ="
+print a
+
+# 3. Floating-Point Numbers (Float)
+print "--- Arithmetic Test (FLOAT) ---"
+var f1 = 10.5
+var f2 = 2.0
+var fres = 0.0
+
+fadd f1 f2 fres
+print "10.5 + 2.0 ="
+print fres
+
+fmul f1 f2 fres
+print "10.5 * 2.0 ="
+print fres
+
+# 4. Bitwise Operations
+print "--- Bitwise Operations Test ---"
+var b1 = 1
+var b2 = 2
+var b_res = 0
+
+shl b1 b2 b_res
+print "1 << 2 ="
+print b_res
+
+bor b1 b2 b_res
+print "1 | 2 ="
+print b_res
+
+# 5. String Operations
+print "--- String Test ---"
+var s1 = "Hello, "
+var s2 = "ParrotOS!"
+var s3 = ""
+
+concat s1 s2 s3
+print "Concat:"
+print s3
+
+var length = 0
+strlen s3 length
+print "Length of s3:"
+print length
+
+# 6. Logic and Transitions (If/Goto)
+print "--- Logic Test ---"
+var x = 50
+var y = 100
+var is_less = 0
+
+cmp x < y -> is_less
+if is_less goto :label_ok
+print "FAIL: 50 not less than 100?"
+goto :label_end
+
+:label_ok
+print "Logic OK: 50 < 100"
+
+:label_end
+
+# 7. Functions and the Stack
+print "--- Function Test ---"
+
+func TestFunc
+print "Inside TestFunc!"
+var t = "fdf"
+print t
+endfunc
+
+call TestFunc
+print "Back from TestFunc"
+
+# 8. Data Types and Casting
+print "--- Type Test ---"
+var my_int = 123
+var type_info = ""
+
+typeof type_info my_int
+print "Type of 123:"
+print type_info
+
+cast my_int str
+print "Int cast to string:"
+print my_int
+
+# 9. Memory and Optimization (Level 1/2)
+print "--- Memory Test ---"
+var mem_size = 64
+var ptr = 0
+malloc mem_size ptr
+print "Memory allocated at pointer:"
+print ptr
+
+free ptr
+print "Memory freed"
+
+# 10. Clearing (clear command)
+clear res
+print "Variable 'res' cleared"
+
+print "--- ALL TESTS COMPLETED ---"

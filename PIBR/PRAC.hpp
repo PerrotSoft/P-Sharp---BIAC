@@ -288,7 +288,6 @@ public:
 		case 0xFF: { // HALT
                         running = false;
         }
-        default: break;
         }
     }
 
@@ -302,6 +301,8 @@ class AOTCompiler {
     uint32_t current_func_id = 0;
     uint32_t current_func_entry = 0;
     uint32_t current_func_end = 0;
+    std::map<uint32_t, uint32_t> func_map; // Временный список для генерации switch
+
     uint32_t read32() { uint32_t v; std::memcpy(&v, &code[pc], 4); pc += 4; return v; }
     int64_t read64() { int64_t v; std::memcpy(&v, &code[pc], 8); pc += 8; return v; }
     double read_dbl() { double v; std::memcpy(&v, &code[pc], 8); pc += 8; return v; }
@@ -538,7 +539,7 @@ public:
                 // Запоминаем для компилятора, где мы сейчас
                 current_func_id = id;
                 current_func_entry = entry_addr;
-
+                func_map[id] = entry_addr;
                 // Находим конец функции (команду 0x06), чтобы знать границы
                 uint32_t search_ptr = pc;
                 while (search_ptr < code.size() && code[search_ptr] != 0x06) {
@@ -547,14 +548,29 @@ public:
                 current_func_end = search_ptr;
 
                 out << "func_table[" << id << "] = " << entry_addr << ";\n";
-                out << "goto L_" << (current_func_end + 1) << "; // Пропускаем тело функции\n";
+                out << "goto L_" << (current_func_end + 1) << "; // Пропускаем тело функции\nF_" << entry_addr << ":\n";
+
                 break;
             }
-            case 0x72: {
+            case 0x72: { // CALL_BY_ID
                 uint32_t id = read32();
-                out << "if(func_table.count(" << id << ")) { cells[--sp].v_int = " << pc << "; cells[sp].type = T_INT; "
-                    << "uint32_t target = func_table[" << id << "]; ";
-                out << "/* Jump to dynamic target is complex in AOT */ }\n"; break;
+                out << "if(func_table.count(" << id << ")) {\n";
+                out << "    uint32_t target = func_table[" << id << "];\n";
+                out << "    cells[--sp].v_int = " << pc << "; cells[sp].type = T_INT;\n"; // Сохраняем адрес возврата
+
+                // Генерируем "диспетчер" переходов
+                out << "    switch(target) {\n";
+
+                // ВНИМАНИЕ: Тебе нужно собрать все адреса входов в функции (entry_addr из 0x71)
+                // и для каждого сгенерировать case. Например:
+                for (auto const& [f_id, f_addr] : func_map) {
+                    out << "        case " << f_addr << ": goto F_" << f_addr << ";\n";
+                }
+
+                out << "        default: std::cerr << \"Runtime Error: Unknown function address \" << target << std::endl; return 1;\n";
+                out << "    }\n";
+                out << "}\n";
+                break;
             }
             default: out << "// Unknown OP " << (int)op << "\n"; break;
             }
