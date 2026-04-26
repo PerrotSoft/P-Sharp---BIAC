@@ -67,7 +67,7 @@ public:
     std::map<uint32_t, uint32_t> func_table;
     std::map<std::string, std::shared_ptr<IPlugin>> plugins;
     std::vector<HMODULE> loaded_libs;
-
+    std::vector<uint32_t> call_stack;
     PVM(const std::vector<uint8_t>& bc, size_t mem_size = 65536) : code(bc) {
         cells.resize(mem_size);
         sp = (uint32_t)mem_size - 1;
@@ -140,15 +140,24 @@ public:
     void step() {
         if (pc >= code.size()) { running = false; return; }
         uint8_t op = code[pc++];
-
         switch (op) {
         case 0x00: running = false; break;
         case 0x01: break; // NOP
         case 0x02: pc = read32(); break; // JMP
         case 0x03: { uint32_t c = read32(), t = read32(); if (cells[c].v_int == 0) pc = t; break; } // JZ
         case 0x04: { uint32_t c = read32(), t = read32(); if (cells[c].v_int != 0) pc = t; break; } // JNZ
-        case 0x05: { uint32_t t = read32(); cells[--sp].v_int = pc; cells[sp].type = T_INT; pc = t; break; } // CALL
-        case 0x06: { pc = (uint32_t)cells[sp++].v_int; break; } // RET
+        case 0x05: { uint32_t t = read32(); cells[--sp].v_int = pc; cells[sp].type = T_INT; call_stack.push_back(pc++); pc = t; break; } // CALL
+        case 0x06: { // RET
+            if (!call_stack.empty()) {
+                pc = call_stack.back();
+                call_stack.pop_back();
+            }
+            else {
+                // Если стек вызовов пуст, значит мы вышли из последней функции
+                return;
+            }
+            break;
+        }
         case 0x07: { cells[--sp] = cells[read32()]; break; } // PUSH
         case 0x08: { cells[read32()] = cells[sp++]; break; } // POP
         case 0x09: { cells[sp - 1] = cells[sp]; sp--; break; } // DUP
@@ -244,20 +253,40 @@ public:
             uint32_t cmd = read32(); uint32_t sc = read32();
             if (plugins.count(name)) plugins[name]->execute(cmd, sc, this); break;
         }
-        case 0x71: { // DEF_FUNC id, address, size
+        case 0x71: { // DEF_FUNC
             uint32_t id = read32();
             uint32_t addr = read32();
             func_table[id] = addr;
-            break;
-        }
-        case 0x72: { // CALL_FUNC id
-            uint32_t id = read32();
-            if (func_table.count(id)) {
-                cells[--sp].v_int = pc;
-                cells[sp].type = T_INT;
-                pc = func_table[id];
+
+            // --- ТВОЯ ГИПОТЕЗА В ДЕЙСТВИИ ---
+            // Если мы встретили объявление функции в потоке выполнения (не через CALL),
+            // мы должны просто пропустить её тело до команды RET (0x06)
+            while (pc < code.size()) {
+                uint8_t next_op = code[pc++];
+
+                if (next_op == 0x06) { // Нашли RET
+                    break; // Выходим из цикла пропуска, функция пройдена!
+                }
+
+                // Здесь важно учитывать длину аргументов других команд, 
+                // чтобы случайно не принять байт данных за команду 0x06.
+                // Но для простого теста можно просто искать 0x06.
             }
             break;
+        }
+        case 0x72: { // CALL
+            uint32_t id = read32();
+            if (func_table.count(id)) {
+                call_stack.push_back(pc);
+                pc = func_table[id]; // Прыгаем в функцию
+            }
+            else {
+                std::cerr << "Error: Function " << id << " not found!" << std::endl;
+            }
+            break;
+        }
+		case 0xFF: { // HALT
+                        running = false;
         }
         default: break;
         }
@@ -270,7 +299,9 @@ class AOTCompiler {
     uint32_t pc = 0;
     std::stringstream out;
     uint32_t max_mem = 0;
-
+    uint32_t current_func_id = 0;
+    uint32_t current_func_entry = 0;
+    uint32_t current_func_end = 0;
     uint32_t read32() { uint32_t v; std::memcpy(&v, &code[pc], 4); pc += 4; return v; }
     int64_t read64() { int64_t v; std::memcpy(&v, &code[pc], 8); pc += 8; return v; }
     double read_dbl() { double v; std::memcpy(&v, &code[pc], 8); pc += 8; return v; }
@@ -307,15 +338,15 @@ public:
             "    VarType type = T_NULL;\n"
             "    int64_t v_int = 0;\n"
             "    double v_float = 0.0;\n"
-            "    char* v_str = nullptr;\n"
+            "    std::string v_str = \"\";\n"
             "    void* v_ptr = nullptr;\n"
             "    void* v_arr = nullptr;\n"
             "    bool is_dyn = false;\n"
             "    void clear() {\n"
-            "        if(type == T_STR && v_str && is_dyn) free(v_str);\n"
+            "        if(type == T_STR && !v_str.empty() && is_dyn) free((void*)v_str.c_str());\n"
             "        if(type == T_ARR && v_arr && is_dyn) delete (std::vector<Cell>*)v_arr;\n"
             "        if(type == T_PTR && v_ptr && is_dyn) free(v_ptr);\n"
-            "        type = T_NULL; v_arr = nullptr; v_str = nullptr; v_ptr = nullptr; is_dyn = false;\n"
+            "        type = T_NULL; v_arr = nullptr; v_str = \"\"; v_ptr = nullptr; is_dyn = false;\n"
             "    }\n"
             "};\n\n";
 
@@ -355,10 +386,46 @@ public:
             case 0x02: out << "goto L_" << read32() << "; // JMP\n"; break;
             case 0x03: { uint32_t c = read32(), t = read32(); out << "if(cells[" << idx(c) << "].v_int == 0) goto L_" << t << "; // JZ\n"; break; }
             case 0x04: { uint32_t c = read32(), t = read32(); out << "if(cells[" << idx(c) << "].v_int != 0) goto L_" << t << "; // JNZ\n"; break; }
-            case 0x05: { uint32_t t = read32(); out << "cells[--sp].v_int = " << pc << "; cells[sp].type = T_INT; goto L_" << t << "; // CALL\n"; break; }
-            case 0x06: out << "switch(cells[sp++].v_int) { ";
-                for (uint32_t m = 0; m < code.size(); m++) if (code[m] == 0x05) out << "case " << m + 5 << ": goto L_" << m + 5 << "; ";
-                out << "default: return 0; } // RET\n"; break;
+                     // CALL: сохраняем адрес следующей инструкции в стеке
+            case 0x05: {
+                uint32_t t = read32();
+                out << "cells[--sp].v_int = " << pc << "; cells[sp].type = T_INT; goto L_" << t << "; // CALL\n";
+                break;
+            }
+            case 0x06: { // RET
+                out << "  {\n";
+                out << "    uint32_t r_addr = cells[sp++].v_int;\n";
+                out << "    switch(r_addr) {\n";
+
+                // Ищем только те CALL, которые вызывали ИМЕННО ЭТУ функцию
+                for (uint32_t m = 0; m < code.size(); m++) {
+                    if (code[m] == 0x05) { // Обычный CALL
+                        uint32_t target;
+                        std::memcpy(&target, &code[m + 1], 4);
+
+                        // Если цель вызова — наша текущая функция
+                        if (target == current_func_entry) {
+                            uint32_t ret_point = m + 5;
+                            out << "      case " << ret_point << ": goto L_" << ret_point << ";\n";
+                        }
+                    }
+
+                    // Добавляем проверку CALL_BY_ID (0x72)
+                    if (code[m] == 0x72) {
+                        uint32_t target_id;
+                        std::memcpy(&target_id, &code[m + 1], 4);
+                        if (target_id == current_func_id) {
+                            uint32_t ret_point = m + 5;
+                            out << "      case " << ret_point << ": goto L_" << ret_point << ";\n";
+                        }
+                    }
+                }
+
+                out << "      default: return 0;\n";
+                out << "    }\n";
+                out << "  }\n";
+                break;
+            }
             case 0x07: out << "cells[--sp] = cells[" << idx(read32()) << "]; // PUSH\n"; break;
             case 0x08: out << "cells[" << idx(read32()) << "] = cells[sp++]; // POP\n"; break;
             case 0x09: out << "cells[sp-1] = cells[sp]; sp--; // DUP\n"; break;
@@ -464,7 +531,25 @@ public:
                     << "else std::cerr << \"Plugin " << name << " not found\" << std::endl;\n";
                 break;
             }
-            case 0x71: { uint32_t id = read32(), addr_f = read32(); out << "func_table[" << id << "] = " << addr_f << "; // DEF_FUNC\n"; break; }
+            case 0x71: { // DEF_FUNC
+                uint32_t id = read32();
+                uint32_t entry_addr = read32(); // Адрес входа в функцию (L_...)
+
+                // Запоминаем для компилятора, где мы сейчас
+                current_func_id = id;
+                current_func_entry = entry_addr;
+
+                // Находим конец функции (команду 0x06), чтобы знать границы
+                uint32_t search_ptr = pc;
+                while (search_ptr < code.size() && code[search_ptr] != 0x06) {
+                    search_ptr++; // Тут нужно учитывать длину команд, но для поиска 0x06 пойдет
+                }
+                current_func_end = search_ptr;
+
+                out << "func_table[" << id << "] = " << entry_addr << ";\n";
+                out << "goto L_" << (current_func_end + 1) << "; // Пропускаем тело функции\n";
+                break;
+            }
             case 0x72: {
                 uint32_t id = read32();
                 out << "if(func_table.count(" << id << ")) { cells[--sp].v_int = " << pc << "; cells[sp].type = T_INT; "

@@ -1,20 +1,80 @@
 ﻿#include "PRAC.hpp" // Включаем определения из PRAC.hpp
-#include <chrono>   // Для кроссплатформенного замера времени
+#include <chrono>   // Для кроссплатформенного замера времени#include <map>
+#include <set>
+#include <unordered_set>
 #ifdef _WIN32
 #include <windows.h>
 #include <commdlg.h>
 #endif
+
+// Структура для 2-й степени компиляции
+struct Statement {
+    std::string opcode;
+    std::vector<std::string> args;
+    std::string original_line;
+};
 
 class PassonCompiler {
     std::vector<uint8_t> bin;
     std::map<std::string, uint32_t> vars;
     std::map<std::string, uint32_t> labels;
     std::map<uint32_t, std::string> pending_jumps;
+    std::map<std::string, uint32_t> func_names;
+    std::unordered_set<std::string> included_files;
+    std::map<std::string, std::string> defines;
     uint32_t next_var = 0;
+    uint32_t next_func_id = 1;
 
     uint32_t getVar(const std::string& name) {
         if (vars.find(name) == vars.end()) vars[name] = next_var++;
         return vars[name];
+    }
+
+    // --- 1 СТЕПЕНЬ: Предкомпиляция ---
+    std::string preprocess(const std::string& source) {
+        std::istringstream stream(source);
+        std::string line, processed;
+        while (std::getline(stream, line)) {
+            std::istringstream iss(line);
+            std::string token;
+            iss >> token;
+
+            if (token == "pragma") continue;
+            if (token == "include") {
+                std::string path; iss >> path;
+                if (!path.empty() && path.front() == '"') path = path.substr(1, path.size() - 2);
+                if (included_files.find(path) == included_files.end()) {
+                    included_files.insert(path);
+                    std::ifstream f(path);
+                    if (f) {
+                        std::stringstream buf; buf << f.rdbuf();
+                        processed += preprocess(buf.str()) + "\n";
+                    }
+                }
+                continue;
+            }
+            if (token == "define") {
+                std::string name, val; iss >> name >> val;
+                defines[name] = val;
+                continue;
+            }
+
+            std::string replaced = line;
+            for (auto const& def : defines) {
+                size_t pos = 0;
+                while ((pos = replaced.find(def.first, pos)) != std::string::npos) {
+                    bool left_ok = (pos == 0 || !isalnum(replaced[pos - 1]));
+                    bool right_ok = (pos + def.first.length() == replaced.length() || !isalnum(replaced[pos + def.first.length()]));
+                    if (left_ok && right_ok) {
+                        replaced.replace(pos, def.first.length(), def.second);
+                        pos += def.second.length();
+                    }
+                    else pos += def.first.length();
+                }
+            }
+            processed += replaced + "\n";
+        }
+        return processed;
     }
 
 public:
@@ -22,27 +82,20 @@ public:
     void emit32(uint32_t v) { uint8_t* p = (uint8_t*)&v; for (int i = 0; i < 4; i++) bin.push_back(p[i]); }
     void emit64(int64_t v) { uint8_t* p = (uint8_t*)&v; for (int i = 0; i < 8; i++) bin.push_back(p[i]); }
 
-    void compileLine(const std::string& line) {
-        std::istringstream iss(line);
-        std::string token;
-        iss >> token;
+    // --- 3 СТЕПЕНЬ: Генерация байт-кода ---
+    void compileStatement(const Statement& stmt) {
+        std::string token = stmt.opcode;
+        auto args = stmt.args;
 
-        if (token.empty() || token[0] == '#') return;
-
-        // Метки
         if (token[0] == ':') {
             labels[token.substr(1)] = (uint32_t)bin.size();
             return;
         }
 
-        std::map<std::string, uint32_t> func_names;
-        uint32_t next_func_id = 1;
-
         if (token == "func") {
-            std::string fName; iss >> fName;
-            func_names[fName] = next_func_id++;
-            emit(0x71);
-            emit32(func_names[fName]);
+            std::string fName = args[0];
+            if (func_names.find(fName) == func_names.end()) func_names[fName] = next_func_id++;
+            emit(0x71); emit32(func_names[fName]);
             uint32_t patch_addr = bin.size();
             emit32(0);
             labels[fName] = bin.size();
@@ -50,20 +103,30 @@ public:
             std::memcpy(&bin[patch_addr], &start_pc, 4);
         }
         else if (token == "call") {
-            std::string fName; iss >> fName;
+            std::string fName = args[0];
             emit(0x72);
+            if (func_names.find(fName) == func_names.end()) func_names[fName] = next_func_id++;
             emit32(func_names[fName]);
         }
-        else if (token == "endfunc") {
-            emit(0x06); // RET
+        else if (token == "endfunc") { emit(0x06);}
+        else if (token == "goto") {
+            std::string label_name = args[0];
+            emit(0x02);
+            pending_jumps[(uint32_t)bin.size()] = label_name;
+            emit32(0);
         }
-        // Переменные
+        else if (token == "if") {
+            std::string res_var = args[0];
+            std::string label_name = args[2];
+            emit(0x04);
+            emit32(getVar(res_var));
+            pending_jumps[(uint32_t)bin.size()] = label_name;
+            emit32(0);
+        }
         else if (token == "var") {
-            std::string name, eq, val;
-            iss >> name >> eq;
-            std::getline(iss, val);
+            std::string name = args[0];
+            std::string val = stmt.original_line.substr(stmt.original_line.find("=") + 1);
             val.erase(0, val.find_first_not_of(" \t"));
-
             uint32_t v = getVar(name);
             if (val[0] == '"') {
                 std::string sval = val.substr(1, val.find_last_of('"') - 1);
@@ -80,106 +143,140 @@ public:
                 emit(0x40); emit32(v); emit64(std::stoll(val));
             }
         }
-        // Сравнение
-        else if (token == "cmp") {
-            std::string a, op_sign, b, arrow, res;
-            iss >> a >> op_sign >> b >> arrow >> res;
-            if (op_sign == "==") emit(0x36); // Используем 0x36 для INT сравнения
-            else if (op_sign == ">") emit(0x37);
-            else if (op_sign == "<") emit(0x38);
-            emit32(getVar(res)); emit32(getVar(a)); emit32(getVar(b));
-        }
-        // Условия и прыжки
-        else if (token == "if") {
-            std::string res_var, go_token, label_name;
-            iss >> res_var >> go_token >> label_name;
-            emit(0x04); // JNZ (Прыжок, если не 0)
-            emit32(getVar(res_var));
-            pending_jumps[(uint32_t)bin.size()] = label_name;
-            emit32(0);
-        }
-        else if (token == "goto") {
-            std::string label_name; iss >> label_name;
-            emit(0x02);
-            pending_jumps[(uint32_t)bin.size()] = label_name;
-            emit32(0);
-        }
-        // Математика
-        else if (token == "add") { std::string a, b, r; iss >> a >> b >> r; emit(0x10); emit32(getVar(r)); emit32(getVar(a)); emit32(getVar(b)); }
-        else if (token == "sub") { std::string a, b, r; iss >> a >> b >> r; emit(0x11); emit32(getVar(r)); emit32(getVar(a)); emit32(getVar(b)); }
-        else if (token == "mul") { std::string a, b, r; iss >> a >> b >> r; emit(0x12); emit32(getVar(r)); emit32(getVar(a)); emit32(getVar(b)); }
-        else if (token == "div") { std::string a, b, r; iss >> a >> b >> r; emit(0x13); emit32(getVar(r)); emit32(getVar(a)); emit32(getVar(b)); }
-        else if (token == "mod") { std::string a, b, r; iss >> a >> b >> r; emit(0x14); emit32(getVar(r)); emit32(getVar(a)); emit32(getVar(b)); }
-        else if (token == "inc") { std::string a; iss >> a; emit(0x15); emit32(getVar(a)); }
-        else if (token == "dec") { std::string a; iss >> a; emit(0x16); emit32(getVar(a)); }
-
-        // Ввод/Вывод
-        else if (token == "print") {
-            std::string name; iss >> name;
-            emit(0x50); emit32(getVar(name)); 
-            emit(0x51); // Перенос строки
-        }
-        else if (token == "input") {
-            std::string name; iss >> name;
-            emit(0x52); emit32(getVar(name));
-        }
-        // Плагины и Память
+        else if (token == "cmp") { emit(args[1] == "==" ? 0x36 : (args[1] == ">" ? 0x37 : 0x38)); emit32(getVar(args[4])); emit32(getVar(args[0])); emit32(getVar(args[2])); }
+        else if (token == "add") { emit(0x10); emit32(getVar(args[2])); emit32(getVar(args[0])); emit32(getVar(args[1])); }
+        else if (token == "sub") { emit(0x11); emit32(getVar(args[2])); emit32(getVar(args[0])); emit32(getVar(args[1])); }
+        else if (token == "mul") { emit(0x12); emit32(getVar(args[2])); emit32(getVar(args[0])); emit32(getVar(args[1])); }
+        else if (token == "div") { emit(0x13); emit32(getVar(args[2])); emit32(getVar(args[0])); emit32(getVar(args[1])); }
+        else if (token == "mod") { emit(0x14); emit32(getVar(args[2])); emit32(getVar(args[0])); emit32(getVar(args[1])); }
+        else if (token == "inc") { emit(0x15); emit32(getVar(args[0])); }
+        else if (token == "dec") { emit(0x16); emit32(getVar(args[0])); }
+        else if (token == "neg") { emit(0x17); emit32(getVar(args[1])); emit32(getVar(args[0])); }
+        else if (token == "fadd") { emit(0x20); emit32(getVar(args[2])); emit32(getVar(args[0])); emit32(getVar(args[1])); }
+        else if (token == "fsub") { emit(0x21); emit32(getVar(args[2])); emit32(getVar(args[0])); emit32(getVar(args[1])); }
+        else if (token == "fmul") { emit(0x22); emit32(getVar(args[2])); emit32(getVar(args[0])); emit32(getVar(args[1])); }
+        else if (token == "fdiv") { emit(0x23); emit32(getVar(args[2])); emit32(getVar(args[0])); emit32(getVar(args[1])); }
+        else if (token == "band") { emit(0x30); emit32(getVar(args[2])); emit32(getVar(args[0])); emit32(getVar(args[1])); }
+        else if (token == "bor") { emit(0x31); emit32(getVar(args[2])); emit32(getVar(args[0])); emit32(getVar(args[1])); }
+        else if (token == "bxor") { emit(0x32); emit32(getVar(args[2])); emit32(getVar(args[0])); emit32(getVar(args[1])); }
+        else if (token == "bnot") { emit(0x33); emit32(getVar(args[1])); emit32(getVar(args[0])); }
+        else if (token == "shl") { emit(0x34); emit32(getVar(args[2])); emit32(getVar(args[0])); emit32(getVar(args[1])); }
+        else if (token == "shr") { emit(0x35); emit32(getVar(args[2])); emit32(getVar(args[0])); emit32(getVar(args[1])); }
+        else if (token == "mov") { emit(0x43); emit32(getVar(args[0])); emit32(getVar(args[1])); }
+        else if (token == "swap") { emit(0x44); emit32(getVar(args[0])); emit32(getVar(args[1])); }
+        else if (token == "clear") { emit(0x48); emit32(getVar(args[0])); }
+        else if (token == "print") { emit(0x50); emit32(getVar(args[0])); emit(0x51); }
+        else if (token == "print_inline") { emit(0x50); emit32(getVar(args[0])); }
+        else if (token == "input") { emit(0x52); emit32(getVar(args[0])); }
+        else if (token == "concat") { emit(0x53); emit32(getVar(args[2])); emit32(getVar(args[0])); emit32(getVar(args[1])); }
+        else if (token == "strlen") { emit(0x54); emit32(getVar(args[1])); emit32(getVar(args[0])); }
+        else if (token == "strcmp") { emit(0x55); emit32(getVar(args[2])); emit32(getVar(args[0])); emit32(getVar(args[1])); }
+        else if (token == "system") { emit(0x60); emit32(getVar(args[0])); }
+        else if (token == "get_info") { emit(0x61); emit32(getVar(args[0])); }
+        else if (token == "arr_get") { emit(0x62); emit32(getVar(args[2])); emit32(getVar(args[0])); emit32(getVar(args[1])); }
+        else if (token == "malloc") { emit(0x63); emit32(getVar(args[1])); emit32(getVar(args[0])); }
+        else if (token == "free") { emit(0x64); emit32(getVar(args[0])); }
         else if (token == "plugin") {
-            std::string pName, cmd, arg; iss >> pName >> cmd >> arg;
-            emit(0x70);
-            emit((uint8_t)pName.length());
+            std::string pName = args[0];
+            emit(0x70); emit((uint8_t)pName.length());
             for (char c : pName) emit(c);
-            emit32(std::stoi(cmd)); emit32(getVar(arg));
+            emit32(std::stoi(args[1])); emit32(getVar(args[2]));
         }
-        else if (token == "cast") {
-            std::string name, type_goal; iss >> name >> type_goal;
-            if (type_goal == "int") emit(0x45);
-            else if (type_goal == "str") emit(0x46);
-            emit32(getVar(name));
-        }
-        else if (token == "typeof") {
-            std::string res, target; iss >> res >> target;
-            emit(0x47); emit32(getVar(res)); emit32(getVar(target));
-        }
+        else if (token == "cast") { emit(args[1] == "int" ? 0x45 : 0x46); emit32(getVar(args[0])); }
+        else if (token == "typeof") { emit(0x47); emit32(getVar(args[0])); emit32(getVar(args[1])); }
         else if (token == "import") {
-            std::string libName; iss >> libName;
-            emit(0x73);
-            emit((uint8_t)libName.length());
+            std::string libName = args[0];
+            emit(0x73); emit((uint8_t)libName.length());
             for (char c : libName) emit(c);
-        }
-        else if (token == "get_info") {
-            std::string resVar;
-            iss >> resVar;
-            emit(0x61);
-            emit32(getVar(resVar));
-        }
-        else if (token == "system") {
-            std::string varName;
-            iss >> varName;
-            emit(0x60);
-            emit32(getVar(varName));
         }
     }
 
-    void compile(const std::string& source) {
-        std::istringstream stream(source);
+    void compile(const std::string& source, int opt_level = 0) {
+        labels.clear();
+        pending_jumps.clear();
+        vars.clear();
+        bin.clear();
+        next_var = 0;
+        std::string clean_source = preprocess(source);
+
+        // --- 2 СТЕПЕНЬ: Разметка и Оптимизация ---
+        std::vector<Statement> ir;
+        std::istringstream ss(clean_source);
         std::string line;
-        while (std::getline(stream, line)) {
-            compileLine(line);
+
+        std::set<std::string> used_funcs;
+        std::map<std::string, int> last_usage;
+
+        while (std::getline(ss, line)) {
+            std::istringstream iss(line);
+            std::string token;
+            iss >> token;
+            if (token.empty() || token[0] == '#') continue;
+
+            Statement stmt;
+            stmt.opcode = token;
+            stmt.original_line = line;
+
+            std::string arg;
+            while (iss >> arg) {
+                // ИСПРАВЛЕНИЕ: удаляем двоеточие из goto :label
+                if ((token == "goto" || token == "if") && arg[0] == ':') {
+                    arg = arg.substr(1);
+                }
+                stmt.args.push_back(arg);
+
+                if (opt_level >= 1 && isalpha(arg[0]) && arg != "int" && arg != "str" && arg != "float") {
+                    last_usage[arg] = ir.size();
+                }
+            }
+            if (token == "call" && opt_level >= 2 && !stmt.args.empty()) used_funcs.insert(stmt.args[0]);
+            ir.push_back(stmt);
         }
 
-        for (auto it = pending_jumps.begin(); it != pending_jumps.end(); ++it) {
-            uint32_t pos = it->first;
-            std::string name = it->second;
+        std::vector<Statement> opt_ir;
+        bool skip_func = false;
+
+        for (size_t i = 0; i < ir.size(); ++i) {
+            auto& stmt = ir[i];
+
+            if (stmt.opcode == "func" && opt_level >= 2) {
+                if (!stmt.args.empty() && stmt.args[0] != "main" && used_funcs.find(stmt.args[0]) == used_funcs.end()) {
+                    skip_func = true; continue;
+                }
+            }
+            if (stmt.opcode == "endfunc" && skip_func) { skip_func = false; continue; }
+            if (skip_func) continue;
+
+            opt_ir.push_back(stmt);
+
+            if (opt_level >= 1) {
+                for (const auto& arg : stmt.args) {
+                    if (last_usage[arg] == i && vars.find(arg) != vars.end()) {
+                        Statement clr; clr.opcode = "clear"; clr.args.push_back(arg);
+                        opt_ir.push_back(clr);
+                    }
+                }
+            }
+        }
+
+        // --- 3 СТЕПЕНЬ: Компиляция в байт-код ---
+        for (const auto& stmt : opt_ir) {
+            compileStatement(stmt);
+        }
+
+        // BACKPATCHING: Финализация адресов
+        for (auto const& [pos, name] : pending_jumps) {
             if (labels.count(name)) {
                 uint32_t addr = labels[name];
                 std::memcpy(&bin[pos], &addr, 4);
             }
             else {
-                std::cerr << "Warning: Label not found -> " << name << "\n";
+                std::cerr << "Warning: Label not found -> " << name << ". Jumping to HALT to prevent loop.\n";
+                uint32_t halt_addr = bin.size();
+                std::memcpy(&bin[pos], &halt_addr, 4);
             }
         }
-        emit(0x00); // HALT
+        emit(0x00); // Конец программы (HALT)
     }
 
     std::vector<uint8_t> get() { return bin; }
