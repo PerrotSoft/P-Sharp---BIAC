@@ -1,6 +1,7 @@
 #include <iostream>
 #include <vector>
 #include <string>
+#include <chrono>
 #include <map>
 #include <cmath>
 #include <memory>
@@ -25,6 +26,12 @@ typedef uint64_t UINT64;
 #endif
 enum VarType { T_NULL, T_INT, T_FLOAT, T_STR, T_PTR, T_ARR };
 
+void error(const std::string& msg) {
+    std::cerr << "Error: " << msg << std::endl;
+    exit(1);
+}
+void print(const std::string& msg) { std::cout << msg; }
+std::string read() { std::string s; std::getline(std::cin, s); return s; }
 struct Cell {
     VarType type = T_NULL;
     int64_t v_int = 0;
@@ -100,7 +107,7 @@ public:
 #ifdef _WIN32
         HMODULE hLib = LoadLibraryA(path.c_str());
         if (!hLib) {
-            std::cerr << "[PVM] Error: Could not load DLL: " << path << " (Code: " << GetLastError() << ")" << std::endl;
+            error("[PVM] Error: Could not load DLL: " + path + " (Code: " + std::to_string(GetLastError()) + ")\n");
             return;
         }
         CreatePluginFunc createFunc = (CreatePluginFunc)GetProcAddress(hLib, "create_plugin");
@@ -117,11 +124,11 @@ public:
             externalPlugin = createFunc();
             if (externalPlugin) {
                 this->loadPlugin(std::shared_ptr<IPlugin>(externalPlugin));
-                std::cout << "[PVM] Loaded plugin: " << externalPlugin->getName() << " from " << path << std::endl;
+                print("[PVM] Loaded plugin: " + externalPlugin->getName() + " from " + path);
             }
         }
         else {
-            std::cerr << "[PVM] Error: 'create_plugin' symbol not found in " << path << std::endl;
+            error("[PVM] Error: 'create_plugin' symbol not found in " + path);
 #ifdef _WIN32
             FreeLibrary(hLib);
 #else
@@ -133,7 +140,12 @@ public:
         this->code = newCode;
         this->pc = 0;
     }
-    uint32_t read32() { uint32_t v = *(uint32_t*)&code[pc]; pc += 4; return v; }
+    uint32_t read32() {
+        uint32_t v;
+        std::memcpy(&v, &code[pc], 4);
+        pc += 4;
+        return v;
+    }
     int64_t read64() { int64_t v = *(int64_t*)&code[pc]; pc += 8; return v; }
     double read_dbl() { double v = *(double*)&code[pc]; pc += 8; return v; }
 
@@ -198,14 +210,13 @@ public:
         }
         case 0x50: {
             uint32_t r = read32();
-            if (cells[r].type == T_INT) std::cout << cells[r].v_int;
-            else if (cells[r].type == T_STR) std::cout << cells[r].v_str;
-            else if (cells[r].type == T_FLOAT) std::cout << cells[r].v_float;
-            std::cout.flush();
+            if (cells[r].type == T_INT) print(std::to_string(cells[r].v_int));
+            else if (cells[r].type == T_STR) print(cells[r].v_str);
+            else if (cells[r].type == T_FLOAT) print(std::to_string(cells[r].v_float));
             break;
         }
-        case 0x51: { std::cout << std::endl; break; }
-        case 0x52: { uint32_t r = read32(); std::cin >> cells[r].v_str; cells[r].type = T_STR; break; }
+        case 0x51: { print(""); break; }
+        case 0x52: { uint32_t r = read32(); cells[r].v_str = read(); cells[r].type = T_STR; break; }
         case 0x53: { uint32_t r = read32(), a = read32(), b = read32(); cells[r].v_str = cells[a].v_str + cells[b].v_str; cells[r].type = T_STR; break; } // CONCAT
         case 0x54: { uint32_t r = read32(), a = read32(); cells[r].v_int = cells[a].v_str.length(); cells[r].type = T_INT; break; } // STRLEN
         case 0x55: { uint32_t r = read32(), a = read32(), b = read32(); cells[r].v_int = (cells[a].v_str == cells[b].v_str); cells[r].type = T_INT; break; } // STRCMP
@@ -281,7 +292,7 @@ public:
                 pc = func_table[id]; // Прыгаем в функцию
             }
             else {
-                std::cerr << "Error: Function " << id << " not found!" << std::endl;
+                error("Function " + std::to_string(id) + " not found!");
             }
             break;
         }

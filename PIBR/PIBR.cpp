@@ -1,5 +1,5 @@
 ﻿#include "PRAC.hpp" // Включаем определения из PRAC.hpp
-#include <chrono>   // Для кроссплатформенного замера времени#include <map>
+#include <chrono>
 #include <set>
 #include <unordered_set>
 #ifdef _WIN32
@@ -271,7 +271,7 @@ public:
                 std::memcpy(&bin[pos], &addr, 4);
             }
             else {
-                std::cerr << "Warning: Label not found -> " << name << ". Jumping to HALT to prevent loop.\n";
+                error("Warning: Label not found -> " + name + ". Jumping to HALT to prevent loop.\n");
                 uint32_t halt_addr = bin.size();
                 std::memcpy(&bin[pos], &halt_addr, 4);
             }
@@ -316,8 +316,8 @@ std::string openSaveDialog() {
     std::string path = "";
 
     if (!hasGUI()) {
-        std::cout << "GUI not detected. Enter full path to save: ";
-        std::getline(std::cin, path);
+        print("GUI not detected. Enter full path to save: ");
+        path = read();
         return path;
     }
 
@@ -393,7 +393,7 @@ int processAction(int argc, char* argv[]) {
             vm.loadLibrary(libs_to_load[i]);
         }
 
-        std::cout << "--- Running PVM (Interpreter) ---" << std::endl;
+        print("--- Running PVM (Interpreter) ---\n");
         vm.run();
         return 0;
     }
@@ -401,7 +401,7 @@ int processAction(int argc, char* argv[]) {
     if (mode == "-pbuild" && argc > 2) {
         std::ifstream infile(argv[2], std::ios::binary);
         if (!infile) {
-            std::cerr << "Error: Could not open file " << argv[2] << std::endl;
+            error("Error: Could not open file " + std::string(argv[2]));
             return 1;
         }
 
@@ -434,7 +434,7 @@ int processAction(int argc, char* argv[]) {
             outfile << "\n";
             outfile.write((char*)bytecode.data(), bytecode.size());
             outfile.close();
-            std::cout << "--- Done! Compiled to .pra with embedded library list ---" << std::endl;
+            print("--- Done! Compiled to .pra with embedded library list ---");
         }
         else {
             std::string outCppName = std::string(argv[2]);
@@ -445,15 +445,15 @@ int processAction(int argc, char* argv[]) {
             AOTCompiler aot;
             aot.compile(bytecode, mem_size, outCppName, libs_to_load);
 
-            std::cout << "--- Done! AOT generated (" << outCppName << ") with " << libs_to_load.size() << " plugins ---" << std::endl;
-            std::cout << "Initial memory size: " << mem_size << " cells." << std::endl;
+            print("--- Done! AOT generated (" + outCppName + ") with " + std::to_string(libs_to_load.size()) + " plugins ---");
+            print("Initial memory size: " + std::to_string(mem_size) + " cells.");
         }
         return 0;
     }
 
     std::string filename = argv[1];
     if (filename.find(".psrb") == std::string::npos && filename.find(".pra") == std::string::npos) {
-        std::cerr << "Error: File must be a .psrb or .pra binary!" << std::endl;
+        error("File must be a .psrb or .pra binary!");
         return 1;
     }
 
@@ -471,7 +471,7 @@ int processAction(int argc, char* argv[]) {
             vm.loadLibrary(lib);
         }
 
-        std::cout << "--- Running PVM (.pra) ---" << std::endl;
+        print("--- Running PVM (.pra) ---\n");
         vm.run();
     }
     else {
@@ -480,7 +480,7 @@ int processAction(int argc, char* argv[]) {
         for (const auto& lib : libs_to_load) {
             vm.loadLibrary(lib);
         }
-        std::cout << "--- Running PVM (.psrb) ---" << std::endl;
+        print("--- Running PVM (.psrb) ---\n");
         vm.run();
     }
     return 0;
@@ -496,41 +496,42 @@ int main(int argc, char* argv[]) {
         return processAction(argc, argv);
     }
 
-    std::cout << "--- PIBR Interactive Console (parrotsoft) ---" << std::endl;
-    std::cout << "Type 'Help' for info or 'Exit' to close." << std::endl;
+    print("--- PIBR Interactive Console (parrotsoft) ---\n");
+    print("Type 'Help' for info or 'Exit' to close.\n");
 
     std::string input;
     while (true) {
-        std::cout << ">> ";
-        std::getline(std::cin, input);
+        print(">> ");
+        input = read();
         if (input.empty()) continue;
 
         if (input == "Exit") break;
 
         if (input == "Help") {
-            std::cout << "Commands:\n  -pasm <file.ps> [-l lib.dll]\n  -pbuild <file.psrb> [--rpa] [mem_size]\n  <file.psrb/pra> [-l lib.dll]\n  Run\n  Exit\n";
+            print("Commands:\n  -pasm <file.ps> [-l lib.dll]\n  -pbuild <file.psrb> [--rpa] [mem_size]\n  <file.psrb/pra> [-l lib.dll]\n  Run\n  Exit\n");
             continue;
         }
 
         if (input == "Run") {
-            std::cout << "Enter your code (type 'END' on a new line to finish):\n";
+            print("Enter your code (type 'END' on a new line to finish):\n");
             std::string line, fullCode;
-            while (std::getline(std::cin, line) && line != "END") {
+            while (true) {
+                line = read();
+                if (line == "END") break;
                 fullCode += line + "\n";
             }
-
             PassonCompiler compiler;
             compiler.compile(fullCode);
             std::vector<uint8_t> bytecode = compiler.get();
 
             PVM vm(bytecode, 100000);
-            std::cout << "--- Execution Start ---" << std::endl;
+            print("--- Execution Start ---\n");
             vm.run();
-            std::cout << "\n--- Execution Finished ---" << std::endl;
+            print("\n--- Execution Finished ---");
 
-            std::cout << "\nSave results?\n1. Original (.ps) + Compiled (.psrb)\n2. Only Compiled (.psrb)\n3. Only Original (.ps)\n4. Skip\n>> ";
+            print("\nSave results?\n1. Original (.ps) + Compiled (.psrb)\n2. Only Compiled (.psrb)\n3. Only Original (.ps)\n4. Skip\n>> ");
             std::string choice;
-            std::getline(std::cin, choice);
+            choice = read();
 
             if (choice == "1" || choice == "2" || choice == "3") {
                 std::string savePath = openSaveDialog();
@@ -549,7 +550,7 @@ int main(int argc, char* argv[]) {
                         f.write((char*)bytecode.data(), bytecode.size());
                         f.close();
                     }
-                    std::cout << "Saved to: " << base << ".*" << std::endl;
+                    print("Saved to: " + base + ".*\n");
                 }
             }
             continue;
@@ -564,7 +565,7 @@ int main(int argc, char* argv[]) {
         for (auto& s : fake_args) c_args.push_back(s.data());
 
         if (processAction((int)c_args.size(), c_args.data()) != 0) {
-            std::cout << "Unknown command or error." << std::endl;
+            print("Unknown command or error.\n");
         }
     }
 
