@@ -1,4 +1,6 @@
 #include <iostream>
+#include <string>
+#include <vector>
 #include <vector>
 #include <string>
 #include <chrono>
@@ -26,12 +28,74 @@ typedef uint64_t UINT64;
 #endif
 enum VarType { T_NULL, T_INT, T_FLOAT, T_STR, T_PTR, T_ARR };
 
-void error(const std::string& msg) {
-    std::cerr << "Error: " << msg << std::endl;
+#if defined(__ANDROID__)
+#include <android/log.h>
+#include <stdio.h>
+#define PLAT_ANDROID
+#define LOG_TAG "ParrotSoft"
+#elif defined(_WIN32)
+#include <windows.h>
+#define PLAT_WIN
+#elif defined(__APPLE__)
+#include <TargetConditionals.h>
+#define PLAT_APPLE
+#else
+#define PLAT_LINUX
+#endif
+
+void print(const char* msg) {
+    if (!msg) return;
+#if defined(PLAT_ANDROID)
+    __android_log_print(ANDROID_LOG_INFO, LOG_TAG, "%s", msg);
+    printf("%s", msg);
+    fflush(stdout);
+#else
+    std::cout << msg << std::flush;
+#endif
+}
+
+// Перегрузка для std::string (чтобы не было ошибок преобразования)
+inline void print(const std::string& msg) {
+    print(msg.c_str());
+}
+
+// --- РЕАЛИЗАЦИЯ ERROR ---
+
+void error(const char* msg) {
+    if (!msg) msg = "Unknown Error";
+#if defined(PLAT_ANDROID)
+    __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, "FATAL: %s", msg);
+#elif defined(PLAT_WIN)
+    // На Windows выводим красивое окошко, если это не чистая консоль
+    MessageBoxA(NULL, msg, "ParrotSoft Fatal Error", MB_ICONERROR);
+#endif
+    std::cerr << "\n[ERROR]: " << msg << std::endl;
     exit(1);
 }
-void print(const std::string& msg) { std::cout << msg; }
-std::string read() { std::string s; std::getline(std::cin, s); return s; }
+
+// Перегрузка для std::string
+inline void error(const std::string& msg) {
+    error(msg.c_str());
+}
+
+// --- РЕАЛИЗАЦИЯ READ ---
+
+std::string read() {
+    std::string s;
+#if defined(PLAT_ANDROID)
+    // На Android stdin иногда капризный, fgets надежнее
+    char buf[512];
+    if (fgets(buf, sizeof(buf), stdin)) {
+        s = buf;
+        if (!s.empty() && s.back() == '\n') s.pop_back();
+    }
+#else
+    if (!std::getline(std::cin, s)) {
+        return "";
+    }
+#endif
+    return s;
+}
 struct Cell {
     VarType type = T_NULL;
     int64_t v_int = 0;
@@ -278,10 +342,6 @@ public:
                 if (next_op == 0x06) { // Нашли RET
                     break; // Выходим из цикла пропуска, функция пройдена!
                 }
-
-                // Здесь важно учитывать длину аргументов других команд, 
-                // чтобы случайно не принять байт данных за команду 0x06.
-                // Но для простого теста можно просто искать 0x06.
             }
             break;
         }
